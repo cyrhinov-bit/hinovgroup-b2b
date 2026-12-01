@@ -88,7 +88,7 @@ export class WindowManager {
       webPreferences: {
         contextIsolation: true,
         nodeIntegration: false,
-        sandbox: false,
+        sandbox: true,
         plugins: true,
         preload: path.join(__dirname, '../main/preload.js'),
       },
@@ -97,7 +97,10 @@ export class WindowManager {
     // Sécurisation de la navigation : liens externes ouverts dans le navigateur par défaut
     this.mainWindow.webContents.setWindowOpenHandler(({ url }) => {
       if (url.startsWith('http://') || url.startsWith('https://') || url.startsWith('mailto:')) {
-        void shell.openExternal(url);
+        const parsedUrl = new URL(url);
+        if (parsedUrl.protocol === 'https:' || parsedUrl.protocol === 'http:' || parsedUrl.protocol === 'mailto:') {
+          void shell.openExternal(parsedUrl.toString());
+        }
       }
       return { action: 'deny' };
     });
@@ -106,7 +109,10 @@ export class WindowManager {
       const isLocal = url.startsWith('file://') || url.startsWith('http://localhost:5173');
       if (!isLocal) {
         event.preventDefault();
-        void shell.openExternal(url);
+        const parsedUrl = new URL(url);
+        if (parsedUrl.protocol === 'https:' || parsedUrl.protocol === 'http:' || parsedUrl.protocol === 'mailto:') {
+          void shell.openExternal(parsedUrl.toString());
+        }
       }
     });
 

@@ -24,6 +24,19 @@ export class WindowStateService {
       if (fs.existsSync(filePath)) {
         const data = fs.readFileSync(filePath, 'utf-8');
         const state = JSON.parse(data) as WindowState;
+        const validDimensions =
+          Number.isFinite(state.width) &&
+          Number.isFinite(state.height) &&
+          state.width >= 1280 &&
+          state.height >= 720;
+        const validPosition =
+          state.x === undefined ||
+          state.y === undefined ||
+          (Number.isFinite(state.x) && Number.isFinite(state.y));
+
+        if (!validDimensions || !validPosition || typeof state.isMaximized !== 'boolean') {
+          throw new Error('Etat de fenetre invalide');
+        }
         
         // Vérifier si la position sauvegardée est toujours visible sur un écran actif
         if (state.x !== undefined && state.y !== undefined) {

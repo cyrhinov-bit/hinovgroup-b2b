@@ -4,6 +4,7 @@ import { ErrorManager } from '../errors/ErrorManager.js';
 import { MenuManager } from '../menu/MenuManager.js';
 import { WindowManager } from '../windows/WindowManager.js';
 import { UpdaterManager } from '../services/updater/UpdaterManager.js';
+import { CSPManager } from '../security/CSPManager.js';
 
 // Empêcher plusieurs instances concurrentes de verrouiller les caches et bases de données SQLite/IndexedDB
 const gotTheLock = app.requestSingleInstanceLock();
@@ -32,6 +33,7 @@ if (!gotTheLock) {
   app.commandLine.appendSwitch('disable-gpu-shader-disk-cache');
 
   app.whenReady().then(() => {
+    CSPManager.apply();
     // Enregistrement des Handlers IPC
     registerIpcHandlers();
 
@@ -58,4 +60,3 @@ if (!gotTheLock) {
     }
   });
 }
-
