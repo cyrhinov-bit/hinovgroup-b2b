@@ -13,6 +13,21 @@ import type {
 } from '../../types/crmModules';
 
 const UNASSIGNED_USER = '__unassigned__';
+const MONTH_NAMES = [
+  'Janvier', 'Février', 'Mars', 'Avril', 'Mai', 'Juin',
+  'Juillet', 'Août', 'Septembre', 'Octobre', 'Novembre', 'Décembre'
+];
+
+const getInterventionPeriod = (intervention: InterventionMaintenance, fallbackYear: number, fallbackMonth: number) => {
+  for (const date of [intervention.date_intervention, intervention.created_at]) {
+    const match = date?.match(/^(\d{4})-(\d{2})/);
+    if (!match) continue;
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    if (month >= 1 && month <= 12) return { year, month };
+  }
+  return { year: fallbackYear, month: fallbackMonth };
+};
 
 export function CrmMaintenance() {
   const { 
@@ -28,6 +43,11 @@ export function CrmMaintenance() {
   const [selectedUserId, setSelectedUserId] = useState('ALL');
   const isViewingOtherUser = isDirecteur && selectedUserId !== 'ALL' && selectedUserId !== currentUser?.id;
   const crmUsers = users.filter(u => !['Caissier', 'Gerant', 'Encaisseur'].includes(u.role));
+  const now = new Date();
+  const currentYear = now.getFullYear();
+  const currentMonth = now.getMonth() + 1;
+  const [selectedYear, setSelectedYear] = useState(currentYear);
+  const [selectedMonth, setSelectedMonth] = useState(currentMonth);
 
   // Navigation Tab
   const [activeTab, setActiveTab] = useState<'TICKETS' | 'TECHNICIENS'>('TICKETS');
@@ -106,12 +126,27 @@ export function CrmMaintenance() {
   // ----------------------------------------------------
   // TICKETS LOGIC
   // ----------------------------------------------------
-  const filteredInterventions = crmMaintenance.filter(m => {
+  const ownerInterventions = crmMaintenance.filter(m => {
     if (isDirecteur && selectedUserId !== 'ALL') {
       const matchesOwner = selectedUserId === UNASSIGNED_USER ? !m.cree_par : m.cree_par === selectedUserId;
       if (!matchesOwner) return false;
     }
     if (!isDirecteur && m.cree_par !== currentUser?.id) return false;
+    return true;
+  });
+  const availableYears = Array.from(new Set([
+    currentYear,
+    ...ownerInterventions.map(m => getInterventionPeriod(m, currentYear, currentMonth).year)
+  ])).sort((a, b) => b - a);
+  const monthCounts = MONTH_NAMES.map((_, index) =>
+    ownerInterventions.filter(m => {
+      const period = getInterventionPeriod(m, currentYear, currentMonth);
+      return period.year === selectedYear && period.month === index + 1;
+    }).length
+  );
+  const filteredInterventions = ownerInterventions.filter(m => {
+    const period = getInterventionPeriod(m, currentYear, currentMonth);
+    if (period.year !== selectedYear || period.month !== selectedMonth) return false;
     const matchesSearch =
       (m.reference || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
       (m.equipement || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
@@ -141,7 +176,7 @@ export function CrmMaintenance() {
       prix_unitaire: 0,
       technicien_assigne: defaultTech,
       statut: 'NOUVEAU',
-      date_intervention: new Date().toISOString().split('T')[0]
+      date_intervention: `${selectedYear}-${String(selectedMonth).padStart(2, '0')}-01`
     });
     setShowTicketModal(true);
   };
@@ -505,6 +540,75 @@ export function CrmMaintenance() {
       {/* ========================================================================= */}
       {activeTab === 'TICKETS' && (
         <>
+          <div className="card" style={{ padding: '14px 18px', marginBottom: '20px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '10px', marginBottom: '12px', paddingBottom: '10px', borderBottom: '1px solid var(--color-border)' }}>
+              <span style={{ fontSize: '0.8rem', fontWeight: 700, color: 'var(--color-text-muted)', textTransform: 'uppercase' }}>Exercice :</span>
+              <div style={{ display: 'flex', gap: '4px', background: 'var(--color-surface-alt)', padding: '3px', borderRadius: 'var(--radius-md)' }}>
+                {availableYears.map(year => (
+                  <button
+                    key={year}
+                    type="button"
+                    onClick={() => setSelectedYear(year)}
+                    style={{
+                      padding: '4px 12px',
+                      fontSize: '0.85rem',
+                      fontWeight: 700,
+                      border: 'none',
+                      borderRadius: 'var(--radius-sm)',
+                      cursor: 'pointer',
+                      background: selectedYear === year ? 'var(--color-primary)' : 'transparent',
+                      color: selectedYear === year ? '#ffffff' : 'var(--color-text)',
+                      transition: 'all 0.15s ease'
+                    }}
+                  >
+                    {year}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(75px, 1fr))', gap: '6px' }}>
+              {MONTH_NAMES.map((name, index) => {
+                const month = index + 1;
+                const isSelected = selectedMonth === month;
+                const countInMonth = monthCounts[index];
+                return (
+                  <button
+                    key={name}
+                    type="button"
+                    onClick={() => setSelectedMonth(month)}
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      padding: '8px 4px',
+                      borderRadius: 'var(--radius-md)',
+                      border: isSelected ? '1.5px solid var(--color-primary)' : '1px solid var(--color-border)',
+                      background: isSelected ? 'rgba(60, 125, 175, 0.1)' : 'var(--color-surface)',
+                      cursor: 'pointer',
+                      transition: 'all 0.15s ease'
+                    }}
+                  >
+                    <span style={{ fontSize: '0.8rem', fontWeight: isSelected ? 700 : 500, color: isSelected ? 'var(--color-primary)' : 'var(--color-text)' }}>
+                      {name}
+                    </span>
+                    <span style={{
+                      fontSize: '10px',
+                      marginTop: '3px',
+                      padding: '1px 6px',
+                      borderRadius: '10px',
+                      fontWeight: 600,
+                      background: countInMonth > 0 ? (isSelected ? 'var(--color-primary)' : 'var(--color-surface-alt)') : 'transparent',
+                      color: countInMonth > 0 ? (isSelected ? '#fff' : 'var(--color-text-muted)') : 'var(--color-text-muted)'
+                    }}>
+                      {countInMonth > 0 ? countInMonth : '-'}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           {/* KPI Cards */}
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '16px', marginBottom: '24px' }}>
             <div className="card" style={{ padding: '16px' }}>
