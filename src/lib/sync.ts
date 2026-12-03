@@ -537,6 +537,21 @@ const nextQuoteNumberCandidate = (base: string): string => {
   return `${base || 'DV'}-bis${Math.floor(1000 + Math.random() * 9000)}`;
 };
 
+const nextServerQuoteNumber = async (quoteData: any, previousNumber: string): Promise<string> => {
+  const numberYear = String(previousNumber || '').match(/^DV-(\d{4})-/)?.[1];
+  const dateYear = String(quoteData.date || '').match(/^(\d{4})-/)?.[1];
+  const year = Number(numberYear || dateYear);
+  if (Number.isInteger(year) && year > 0) {
+    const { data, error } = await supabase.rpc('next_quote_number', { p_year: year });
+    if (!error && typeof data === 'string' && data !== previousNumber) return data;
+    if (error && (isNetworkOrTransientError(error) || isAuthError(error))) throw error;
+    if (error && !isMissingRpcError(error)) {
+      console.warn('[Sync] Allocation du numéro de devis côté serveur échouée :', error.message);
+    }
+  }
+  return nextQuoteNumberCandidate(previousNumber);
+};
+
 const buildQuoteRpcPayload = (quoteData: any, lines: any[]) => ({
   p_quote: {
     id: quoteData.id,
@@ -581,15 +596,25 @@ const tryRpcQuoteUpsert = async (quoteData: any, lines: any[], tag: string): Pro
     if (!error) return 'ok';
     if (isMissingRpcError(error)) return 'missing';
     if (isUniqueViolationError(error)) {
-      // Doublon de quote_number multi-poste : régénère et rejoue une fois via RPC
-      const retryNumber = nextQuoteNumberCandidate(quoteData.quoteNumber);
-      console.warn(`[Sync] ${tag} numéro en doublon, régénération ${quoteData.quoteNumber} -> ${retryNumber}`);
-      const retry = await supabase.rpc('upsert_quote_with_lines', buildQuoteRpcPayload({ ...quoteData, quoteNumber: retryNumber }, lines));
-      if (!retry.error) {
-        await backfillLocalQuoteNumber(quoteData.id, retryNumber);
-        return 'ok';
+      let candidateBase = quoteData.quoteNumber;
+      let lastError = error;
+      // Numéros pris localement peuvent être loin derrière le compteur serveur.
+      // Recalcule côté serveur à chaque conflit (les tentatives répétées réutilisent
+      // le même payload et doivent donc pouvoir dépasser plusieurs doublons).
+      for (let attempt = 0; attempt < 5 && isUniqueViolationError(lastError); attempt++) {
+        const retryNumber = await nextServerQuoteNumber(quoteData, candidateBase);
+        console.warn(`[Sync] ${tag} numéro en doublon, régénération ${candidateBase} -> ${retryNumber}`);
+        const retry = await supabase.rpc('upsert_quote_with_lines', buildQuoteRpcPayload({ ...quoteData, quoteNumber: retryNumber }, lines));
+        if (!retry.error) {
+          await backfillLocalQuoteNumber(quoteData.id, retryNumber);
+          return 'ok';
+        }
+        if (isMissingRpcError(retry.error)) return 'missing';
+        lastError = retry.error;
+        candidateBase = retryNumber;
       }
-      if (isMissingRpcError(retry.error)) return 'missing';
+      console.error(`[Sync] ${tag} RPC échouée :`, lastError.message);
+      return 'error';
     }
     console.error(`[Sync] ${tag} RPC échouée :`, error.message);
     return 'error';
@@ -1348,7 +1373,7 @@ export const processSyncQueue = async () => {
           }], { onConflict: 'id' });
 
           if (error && isUniqueViolationError(error)) {
-            const retryNumber = nextQuoteNumberCandidate(quoteData.quoteNumber);
+            const retryNumber = await nextServerQuoteNumber(quoteData, quoteData.quoteNumber);
             console.warn(`[Sync] INSERT_QUOTE numéro en doublon, régénération ${quoteData.quoteNumber} -> ${retryNumber}`);
             const retry = await supabase.from('quotes').upsert([{
               id: quoteData.id,
