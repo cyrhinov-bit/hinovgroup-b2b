@@ -82,9 +82,9 @@ export function Factures() {
     invoice.created_by,
   ].find((owner): owner is string => !!owner);
   const canManageInvoice = (invoice: Invoice) =>
-    !isDirector || invoiceOwner(invoice) === currentUser?.id;
+    isDirector || invoiceOwner(invoice) === currentUser?.id;
   const canManageInvoicePayment = (payment: (typeof invoicePayments)[number]) =>
-    !isDirector || (payment.createdBy || payment.created_by) === currentUser?.id;
+    isDirector || (payment.createdBy || payment.created_by) === currentUser?.id;
 
   // Période de suivi (Année & Mois)
   const [selectedYear, setSelectedYear] = useState<number>(2026);
@@ -287,7 +287,7 @@ export function Factures() {
   const handleSaveInvoice = async (e: React.FormEvent) => {
     e.preventDefault();
     const editingInvoice = editingInvoiceId ? invoices.find(i => i.id === editingInvoiceId) : undefined;
-    if (isViewingOtherUser || (editingInvoiceId && (!editingInvoice || !canManageInvoice(editingInvoice)))) return;
+    if ((isViewingOtherUser && !editingInvoiceId) || (editingInvoiceId && (!editingInvoice || !canManageInvoice(editingInvoice)))) return;
 
     if (!formClientName.trim()) {
       toast.error('Veuillez renseigner le Client.');
@@ -986,7 +986,7 @@ export function Factures() {
           />
           {isViewingOtherUser && (
             <span style={{ color: 'var(--color-text-muted)', fontSize: '0.85rem' }}>
-              Consultation en lecture seule : les données d’un autre utilisateur ne peuvent pas être modifiées.
+              L’ajout et l’importation sont désactivés dans le filtre d’un autre utilisateur.
             </span>
           )}
         </div>
