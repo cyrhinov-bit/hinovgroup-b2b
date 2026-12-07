@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   Plus,
   Download,
@@ -25,32 +25,12 @@ import { generateQuotePdf, downloadBlob, ensureDevisPdfAssets } from '../lib/pdf
 import { sendQuoteByMail } from '../lib/mailUtils';
 import { ReportPdfPreview, type ReportPdfPreviewData } from '../components/ReportPdfPreview';
 import { MailSmtpSettings } from '../components/MailSmtpSettings';
+import { YearMonthNavigator } from '../components/YearMonthNavigator';
+import { getYearMonth, MONTH_NAMES } from '../lib/period';
 import type { Quote } from '../context/AppContext';
 import { canViewAll, visibleTo, canManageOwned } from '../lib/scope';
 
-type PeriodFilter = 
-  | 'ALL' 
-  | 'TODAY' 
-  | '7_DAYS' 
-  | 'THIS_MONTH' 
-  | 'THIS_QUARTER' 
-  | 'THIS_YEAR'
-  | `MONTH_${number}`;
-
-const MONTH_OPTIONS = [
-  { value: 'MONTH_1', label: 'Janvier' },
-  { value: 'MONTH_2', label: 'Février' },
-  { value: 'MONTH_3', label: 'Mars' },
-  { value: 'MONTH_4', label: 'Avril' },
-  { value: 'MONTH_5', label: 'Mai' },
-  { value: 'MONTH_6', label: 'Juin' },
-  { value: 'MONTH_7', label: 'Juillet' },
-  { value: 'MONTH_8', label: 'Août' },
-  { value: 'MONTH_9', label: 'Septembre' },
-  { value: 'MONTH_10', label: 'Octobre' },
-  { value: 'MONTH_11', label: 'Novembre' },
-  { value: 'MONTH_12', label: 'Décembre' },
-] as const;
+type QuickPeriodFilter = 'ALL' | 'TODAY' | '7_DAYS' | 'THIS_MONTH' | 'THIS_QUARTER' | 'THIS_YEAR';
 
 function isQuoteExpired(q: Quote): boolean {
   if (!q.validUntil) return false;
@@ -70,25 +50,16 @@ export function Devis() {
   const [statusFilter, setStatusFilter] = useState('');
   const [serviceFilter, setServiceFilter] = useState('');
   const [authorFilter, setAuthorFilter] = useState<string>(searchParams.get('authorId') || '');
-  const [periodFilter, setPeriodFilter] = useState<PeriodFilter>('ALL');
-  const [yearFilter, setYearFilter] = useState<string>(new Date().getFullYear().toString());
+  const [periodFilter, setPeriodFilter] = useState<QuickPeriodFilter>('ALL');
+  const now = new Date();
+  const currentYear = now.getFullYear();
+  const currentMonth = now.getMonth() + 1;
+  const [selectedYear, setSelectedYear] = useState(currentYear);
+  const [selectedMonth, setSelectedMonth] = useState(currentMonth);
   const [preview, setPreview] = useState<ReportPdfPreviewData | null>(null);
   const [currentPage, setCurrentPage] = useState(1);
   const [activeTab, setActiveTab] = useState<'list' | 'mail'>('list');
   const PAGE_SIZE = 20;
-
-  const availableYears = useMemo(() => {
-    const setY = new Set<number>();
-    const currentY = new Date().getFullYear();
-    setY.add(currentY);
-    quotes.forEach(q => {
-      if (q.date) {
-        const y = new Date(q.date).getFullYear();
-        if (!isNaN(y)) setY.add(y);
-      }
-    });
-    return Array.from(setY).sort((a, b) => b - a);
-  }, [quotes]);
 
   useEffect(() => {
     const authorParam = searchParams.get('authorId');
@@ -99,61 +70,48 @@ export function Devis() {
 
   const isDirector = canViewAll(currentUser?.role);
 
-  const getClientName = (id: string) => clients.find(c => c.id === id)?.name || 'Inconnu';
+  const getClientName = useCallback((id: string) => clients.find(c => c.id === id)?.name || 'Inconnu', [clients]);
   const getServiceName = (id?: string) => services.find(s => s.id === id)?.name || '-';
-  const getUserName = (id?: string) => users.find(u => u.id === id)?.name || 'Non assigné';
+  const getUserName = useCallback((id?: string) => users.find(u => u.id === id)?.name || 'Non assigné', [users]);
 
-  // Helper date filtering — une date absente/invalide n'est incluse que pour "ALL"
-  const isDateInPeriod = (dateStr?: string, period: PeriodFilter = periodFilter): boolean => {
-    if (period === 'ALL') return true;
+  const isDateInQuickPeriod = useCallback((dateStr?: string): boolean => {
+    if (periodFilter === 'ALL') return true;
     if (!dateStr) return false;
-    
-    const d = new Date(dateStr);
-    if (isNaN(d.getTime())) return false;
-
-    // Filtrage par mois spécifique (1 à 12)
-    if (period.startsWith('MONTH_')) {
-      const monthNum = parseInt(period.replace('MONTH_', ''), 10) - 1; // 0-indexed
-      if (d.getMonth() !== monthNum) return false;
-      if (yearFilter && yearFilter !== 'ALL') {
-        return d.getFullYear() === Number(yearFilter);
-      }
-      return true;
-    }
-
-    const now = new Date();
-    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    
-    switch (period) {
+    const date = new Date(dateStr);
+    if (isNaN(date.getTime())) return false;
+    const today = new Date();
+    const startOfToday = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+    switch (periodFilter) {
       case 'TODAY':
-        return d >= startOfToday;
-      case '7_DAYS': {
-        const weekAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-        return d >= weekAgo;
-      }
+        return date >= startOfToday;
+      case '7_DAYS':
+        return date >= new Date(today.getTime() - 7 * 24 * 60 * 60 * 1000);
       case 'THIS_MONTH':
-        return d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear();
-      case 'THIS_QUARTER': {
-        const currentQuarter = Math.floor(now.getMonth() / 3);
-        const itemQuarter = Math.floor(d.getMonth() / 3);
-        return itemQuarter === currentQuarter && d.getFullYear() === now.getFullYear();
-      }
+        return date.getMonth() === today.getMonth() && date.getFullYear() === today.getFullYear();
+      case 'THIS_QUARTER':
+        return Math.floor(date.getMonth() / 3) === Math.floor(today.getMonth() / 3) && date.getFullYear() === today.getFullYear();
       case 'THIS_YEAR':
-        return d.getFullYear() === now.getFullYear();
+        return date.getFullYear() === today.getFullYear();
       default:
         return true;
     }
-  };
+  }, [periodFilter]);
 
   // Scopage : direction = tout, autres rôles (Responsable inclus) = propres devis uniquement
   const allowedQuotes = useMemo(() => {
     return visibleTo(quotes, currentUser?.role, currentUser?.id, q => [q.commercialId]);
   }, [quotes, currentUser]);
+  const availableYears = useMemo(() => Array.from(new Set([
+    currentYear,
+    ...allowedQuotes.map(q => getYearMonth(q.date, currentYear, currentMonth).year)
+  ])).sort((a, b) => b - a), [allowedQuotes, currentYear, currentMonth]);
 
   const filteredQuotes = useMemo(() => {
     return allowedQuotes.filter(q => {
       // 1. Période
-      if (!isDateInPeriod(q.date)) return false;
+      const period = getYearMonth(q.date, currentYear, currentMonth);
+      if (period.year !== selectedYear || period.month !== selectedMonth) return false;
+      if (!isDateInQuickPeriod(q.date)) return false;
 
       // 2. Recherche
       if (filter.trim()) {
@@ -186,7 +144,7 @@ export function Devis() {
 
       return true;
     }).sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-  }, [allowedQuotes, filter, statusFilter, serviceFilter, authorFilter, periodFilter, yearFilter, clients, users]);
+  }, [allowedQuotes, filter, statusFilter, serviceFilter, authorFilter, selectedYear, selectedMonth, currentYear, currentMonth, getClientName, getUserName, isDateInQuickPeriod, users]);
 
   // Calcul de la marge totale d'un devis (total vente - coût de revient)
   const computeQuoteMargin = (q: Quote): number => {
@@ -213,7 +171,7 @@ export function Devis() {
   const paginatedQuotes = filteredQuotes.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
 
   // Reset page à chaque changement de filtre
-  useEffect(() => { setCurrentPage(1); }, [filter, statusFilter, serviceFilter, authorFilter, periodFilter, yearFilter]);
+  useEffect(() => { setCurrentPage(1); }, [filter, statusFilter, serviceFilter, authorFilter, periodFilter, selectedYear, selectedMonth]);
 
   // Liste des utilisateurs éligibles pour le filtre + compteur pré-calculé (O(N))
   const quoteCountByAuthor = useMemo(() => {
@@ -235,7 +193,8 @@ export function Devis() {
     setServiceFilter('');
     setAuthorFilter('');
     setPeriodFilter('ALL');
-    setYearFilter(new Date().getFullYear().toString());
+    setSelectedYear(currentYear);
+    setSelectedMonth(currentMonth);
     setCurrentPage(1);
     setSearchParams({});
   };
@@ -344,6 +303,20 @@ export function Devis() {
       ) : (
         <>
 
+      <YearMonthNavigator
+        years={availableYears}
+        selectedYear={selectedYear}
+        selectedMonth={selectedMonth}
+        monthCounts={MONTH_NAMES.map((_, index) =>
+          allowedQuotes.filter(q => {
+            const period = getYearMonth(q.date, currentYear, currentMonth);
+            return period.year === selectedYear && period.month === index + 1;
+          }).length
+        )}
+        onYearChange={setSelectedYear}
+        onMonthChange={setSelectedMonth}
+      />
+
       {/* ─── BANDEAU DE FILTRES AVANCÉS ───────────────────────── */}
       <div className="card" style={{ marginBottom: '20px', padding: '16px 20px', border: hasActiveFilters ? '1.5px solid rgba(37, 99, 235, 0.4)' : '1px solid var(--color-border)' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', flexWrap: 'wrap', gap: '8px' }}>
@@ -353,11 +326,6 @@ export function Devis() {
             {authorFilter && (
               <span className="badge-status" style={{ background: 'rgba(37, 99, 235, 0.12)', color: '#2563EB', fontSize: '11px', fontWeight: 600 }}>
                 👤 {getUserName(authorFilter)}
-              </span>
-            )}
-            {periodFilter.startsWith('MONTH_') && (
-              <span className="badge-status" style={{ background: 'rgba(16, 185, 129, 0.12)', color: '#059669', fontSize: '11px', fontWeight: 600 }}>
-                📅 {MONTH_OPTIONS.find(m => m.value === periodFilter)?.label} {yearFilter !== 'ALL' && yearFilter ? yearFilter : ''}
               </span>
             )}
             {hasActiveFilters && (
@@ -393,6 +361,23 @@ export function Devis() {
             />
           </div>
 
+          <div>
+            <select
+              className="table-input"
+              style={{ width: '100%', fontSize: '0.85rem' }}
+              value={periodFilter}
+              onChange={e => setPeriodFilter(e.target.value as QuickPeriodFilter)}
+              aria-label="Période rapide"
+            >
+              <option value="ALL">Aucune période rapide</option>
+              <option value="TODAY">Aujourd'hui</option>
+              <option value="7_DAYS">7 derniers jours</option>
+              <option value="THIS_MONTH">Ce mois-ci</option>
+              <option value="THIS_QUARTER">Ce trimestre</option>
+              <option value="THIS_YEAR">Cette année</option>
+            </select>
+          </div>
+
           {/* Filtre par Utilisateur / Auteur (Pour Admin et Responsables) */}
           {isDirector && (
             <div>
@@ -421,47 +406,6 @@ export function Devis() {
               </select>
             </div>
           )}
-
-          {/* Période & Mois */}
-          <div>
-            <div style={{ display: 'flex', gap: '6px' }}>
-              <select
-                className="table-input"
-                style={{ width: '100%', fontSize: '0.85rem', fontWeight: periodFilter !== 'ALL' ? 600 : 400 }}
-                value={periodFilter}
-                onChange={e => setPeriodFilter(e.target.value as PeriodFilter)}
-              >
-                <option value="ALL">📅 Toute la période</option>
-                <option value="TODAY">Aujourd'hui</option>
-                <option value="7_DAYS">7 derniers jours</option>
-                <option value="THIS_MONTH">Ce mois-ci</option>
-                <option value="THIS_QUARTER">Ce trimestre</option>
-                <option value="THIS_YEAR">Cette année</option>
-                <optgroup label="── Mois (1 à 12) ──">
-                  {MONTH_OPTIONS.map(m => (
-                    <option key={m.value} value={m.value}>
-                      {m.label}
-                    </option>
-                  ))}
-                </optgroup>
-              </select>
-
-              {periodFilter.startsWith('MONTH_') && (
-                <select
-                  className="table-input"
-                  style={{ width: '92px', fontSize: '0.85rem', fontWeight: 600, borderColor: 'var(--color-primary)' }}
-                  value={yearFilter}
-                  onChange={e => setYearFilter(e.target.value)}
-                  title="Année de l'exercice"
-                >
-                  <option value="ALL">Toutes</option>
-                  {availableYears.map(yr => (
-                    <option key={yr} value={yr}>{yr}</option>
-                  ))}
-                </select>
-              )}
-            </div>
-          </div>
 
           {/* Statut */}
           <div>

@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react';
+import { useState } from 'react';
 import { v4 as uuidv4 } from 'uuid';
 import { Wallet, Plus, AlertTriangle, CheckCircle2, Calendar, Archive, ChevronDown, ChevronRight, Smartphone, Layers } from 'lucide-react';
 import { useAppContext } from '../../context/AppContext';
@@ -7,6 +7,8 @@ import { Button } from '../../components/ui/Button';
 import { Modal } from '../../components/ui/Modal';
 import { Badge } from '../../components/ui/Badge';
 import { todayLocalKey, toLocalDayKey, getWeekKey, formatWeekLabel, isCurrentWeek } from '../../lib/dates';
+import { YearMonthNavigator } from '../../components/YearMonthNavigator';
+import { getYearMonth, MONTH_NAMES } from '../../lib/period';
 
 export default function PosCash() {
   const { posCashSessions, posTransactions, posReturns, addPosCashSession, updatePosCashSession, users } = useAppContext();
@@ -17,6 +19,11 @@ export default function PosCash() {
   const [showClose, setShowClose] = useState(false);
   const [finalAmount, setFinalAmount] = useState('');
   const [isBusy, setIsBusy] = useState(false);
+  const now = new Date();
+  const currentYear = now.getFullYear();
+  const currentMonth = now.getMonth() + 1;
+  const [selectedYear, setSelectedYear] = useState(currentYear);
+  const [selectedMonth, setSelectedMonth] = useState(currentMonth);
   // Session ciblée par la clôture (session du jour par défaut, ou session antérieure à régulariser)
   const [closingSessionId, setClosingSessionId] = useState<string | null>(null);
 
@@ -33,6 +40,20 @@ export default function PosCash() {
   const closedSessions = posCashSessions
     .filter(s => s.status === 'Fermée')
     .sort((a, b) => b.openedAt.localeCompare(a.openedAt));
+  const periodClosedSessions = closedSessions.filter(session => {
+    const period = getYearMonth(session.openedAt, currentYear, currentMonth);
+    return period.year === selectedYear && period.month === selectedMonth;
+  });
+  const availableYears = Array.from(new Set([
+    currentYear,
+    ...closedSessions.map(session => getYearMonth(session.openedAt, currentYear, currentMonth).year)
+  ])).sort((a, b) => b - a);
+  const monthCounts = MONTH_NAMES.map((_, index) =>
+    closedSessions.filter(session => {
+      const period = getYearMonth(session.openedAt, currentYear, currentMonth);
+      return period.year === selectedYear && period.month === index + 1;
+    }).length
+  );
 
   const validTx = posTransactions.filter(t => t.status === 'Validée');
 
@@ -174,10 +195,10 @@ export default function PosCash() {
   const currentWeekKey = getWeekKey(new Date());
 
   // Regroupement des sessions clôturées par semaine (du lundi au dimanche)
-  const sessionsByWeek = useMemo(() => {
-    const map = new Map<string, typeof closedSessions>();
+  const sessionsByWeek = (() => {
+    const map = new Map<string, typeof periodClosedSessions>();
 
-    closedSessions.forEach(s => {
+    periodClosedSessions.forEach(s => {
       const key = getWeekKey(s.openedAt);
       if (!map.has(key)) {
         map.set(key, []);
@@ -208,7 +229,7 @@ export default function PosCash() {
         totalDiff,
       };
     });
-  }, [closedSessions, validTx, posReturns, currentWeekKey]);
+  })();
 
   // État des semaines dépliées : par défaut la semaine courante (ou la première) est ouverte
   const [expandedWeeks, setExpandedWeeks] = useState<Record<string, boolean>>(() => {
@@ -361,12 +382,20 @@ export default function PosCash() {
       </div>
 
       {/* Historique des sessions archivées par semaine */}
+      <YearMonthNavigator
+        years={availableYears}
+        selectedYear={selectedYear}
+        selectedMonth={selectedMonth}
+        monthCounts={monthCounts}
+        onYearChange={setSelectedYear}
+        onMonthChange={setSelectedMonth}
+      />
       <div style={cardStyle}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px', flexWrap: 'wrap', gap: '12px' }}>
           <div>
             <h3 style={{ fontSize: '16px', fontWeight: 600, margin: 0 }}>Historique des sessions</h3>
             <div style={{ fontSize: '13px', color: 'var(--color-text-muted)', marginTop: '2px' }}>
-              {closedSessions.length} session(s) clôturée(s) archivée(s) sur {sessionsByWeek.length} semaine(s)
+              {periodClosedSessions.length} session(s) clôturée(s) archivée(s) sur {sessionsByWeek.length} semaine(s)
             </div>
           </div>
           {sessionsByWeek.length > 1 && (

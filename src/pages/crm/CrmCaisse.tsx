@@ -4,6 +4,8 @@ import { useAppContext } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import { useConfirm } from '../../components/ConfirmModal';
 import type { MouvementCaisse, TypeMouvementCaisse, ModeReglement } from '../../types/crmModules';
+import { YearMonthNavigator } from '../../components/YearMonthNavigator';
+import { getYearMonth, MONTH_NAMES } from '../../lib/period';
 
 const CATEGORIES_SORTIES = [
   { value: 'ACHATS', label: 'Achats Fournisseurs' },
@@ -43,6 +45,11 @@ export function CrmCaisse() {
   const [selectedUserId, setSelectedUserId] = useState('ALL');
   const isViewingOtherUser = isDirecteur && selectedUserId !== 'ALL' && selectedUserId !== currentUser?.id;
   const crmUsers = users.filter(u => !['Caissier', 'Gerant', 'Encaisseur'].includes(u.role));
+  const now = new Date();
+  const currentYear = now.getFullYear();
+  const currentMonth = now.getMonth() + 1;
+  const [selectedYear, setSelectedYear] = useState(currentYear);
+  const [selectedMonth, setSelectedMonth] = useState(currentMonth);
 
   const [formData, setFormData] = useState<{
     type: TypeMouvementCaisse;
@@ -71,8 +78,21 @@ export function CrmCaisse() {
         : crmCaisse.filter(m => m.cree_par === selectedUserId))
     : crmCaisse.filter(m => m.cree_par === currentUser?.id);
 
+  const availableYears = Array.from(new Set([
+    currentYear,
+    ...ownCaisse.map(m => getYearMonth(m.date_mouvement || m.created_at, currentYear, currentMonth).year)
+  ])).sort((a, b) => b - a);
+  const monthCounts = MONTH_NAMES.map((_, index) =>
+    ownCaisse.filter(m => {
+      const period = getYearMonth(m.date_mouvement || m.created_at, currentYear, currentMonth);
+      return period.year === selectedYear && period.month === index + 1;
+    }).length
+  );
+
   const filteredMouvements = useMemo(() => {
     return ownCaisse.filter(m => {
+      const period = getYearMonth(m.date_mouvement || m.created_at, currentYear, currentMonth);
+      if (period.year !== selectedYear || period.month !== selectedMonth) return false;
       const matchesSearch =
         (m.motif || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
         (m.reference_piece || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
@@ -81,7 +101,7 @@ export function CrmCaisse() {
       const matchesCategory = categoryFilter === 'ALL' || m.categorie === categoryFilter;
       return matchesSearch && matchesType && matchesCategory;
     }).sort((a, b) => new Date(b.date_mouvement || b.created_at || '').getTime() - new Date(a.date_mouvement || a.created_at || '').getTime());
-  }, [ownCaisse, searchTerm, typeFilter, categoryFilter]);
+  }, [ownCaisse, searchTerm, typeFilter, categoryFilter, currentYear, currentMonth, selectedYear, selectedMonth]);
 
   // Financial Metrics — calculées sur le périmètre visible (ownCaisse), PAS sur le filtre
   // de recherche : une recherche ne doit jamais changer le solde affiché.
@@ -223,6 +243,15 @@ export function CrmCaisse() {
           Consultation en lecture seule : les mouvements d’un autre utilisateur ne peuvent pas être modifiés.
         </div>
       )}
+
+      <YearMonthNavigator
+        years={availableYears}
+        selectedYear={selectedYear}
+        selectedMonth={selectedMonth}
+        monthCounts={monthCounts}
+        onYearChange={setSelectedYear}
+        onMonthChange={setSelectedMonth}
+      />
 
       {/* KPI Cards */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '16px', marginBottom: '24px' }}>

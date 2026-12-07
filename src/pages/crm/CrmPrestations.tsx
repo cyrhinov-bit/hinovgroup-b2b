@@ -4,6 +4,8 @@ import { useAppContext } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import { useConfirm } from '../../components/ConfirmModal';
 import { CrmUserFilter, CRM_UNASSIGNED_USER } from '../../components/crm/CrmUserFilter';
+import { YearMonthNavigator } from '../../components/YearMonthNavigator';
+import { getYearMonth, MONTH_NAMES } from '../../lib/period';
 import type { PrestationCommande, StatutPrestation } from '../../types/crmModules';
 
 export function CrmPrestations() {
@@ -26,6 +28,11 @@ export function CrmPrestations() {
   const isViewingOtherUser = isDirecteur && selectedUserId !== 'ALL' && selectedUserId !== currentUser?.id;
   const canManagePrestation = (prestation: PrestationCommande) =>
     !isDirecteur || prestation.cree_par === currentUser?.id;
+  const now = new Date();
+  const currentYear = now.getFullYear();
+  const currentMonth = now.getMonth() + 1;
+  const [selectedYear, setSelectedYear] = useState(currentYear);
+  const [selectedMonth, setSelectedMonth] = useState(currentMonth);
 
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
@@ -97,13 +104,30 @@ export function CrmPrestations() {
     : 0;
   const benefice_net = marge_interne - (c_app + c_resp + c_com);
 
-  const filteredPrestations = crmPrestations.filter(p => {
+  const ownerPrestations = crmPrestations.filter(p => {
     // Scopage : direction = tout, autres = uniquement ses propres commandes
     if (!isDirecteur && p.cree_par !== currentUser?.id && p.commercial_id !== currentUser?.id && p.apporteur_id !== currentUser?.id) return false;
     if (isDirecteur && selectedUserId !== 'ALL') {
       const ownerMatches = selectedUserId === CRM_UNASSIGNED_USER ? !p.cree_par : p.cree_par === selectedUserId;
       if (!ownerMatches) return false;
     }
+    return true;
+  });
+  const prestationPeriod = (p: PrestationCommande) =>
+    getYearMonth(p.date_creation || p.date_commande || p.created_at, currentYear, currentMonth);
+  const availableYears = Array.from(new Set([
+    currentYear,
+    ...ownerPrestations.map(p => prestationPeriod(p).year)
+  ])).sort((a, b) => b - a);
+  const monthCounts = MONTH_NAMES.map((_, index) =>
+    ownerPrestations.filter(p => {
+      const period = prestationPeriod(p);
+      return period.year === selectedYear && period.month === index + 1;
+    }).length
+  );
+  const filteredPrestations = ownerPrestations.filter(p => {
+    const period = prestationPeriod(p);
+    if (period.year !== selectedYear || period.month !== selectedMonth) return false;
     const matchesSearch =
       (p.reference || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
       (p.designation || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
@@ -394,6 +418,15 @@ export function CrmPrestations() {
           Consultation en lecture seule : les données d’un autre utilisateur ne peuvent pas être modifiées.
         </div>
       )}
+
+      <YearMonthNavigator
+        years={availableYears}
+        selectedYear={selectedYear}
+        selectedMonth={selectedMonth}
+        monthCounts={monthCounts}
+        onYearChange={setSelectedYear}
+        onMonthChange={setSelectedMonth}
+      />
 
       {/* KPI Cards */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '16px', marginBottom: '24px' }}>

@@ -4,6 +4,8 @@ import { useAppContext } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import { useConfirm } from '../../components/ConfirmModal';
 import type { CommissionPrestation, StatutCommission, TypeBeneficiaire } from '../../types/crmModules';
+import { YearMonthNavigator } from '../../components/YearMonthNavigator';
+import { getYearMonth, MONTH_NAMES } from '../../lib/period';
 
 export function CrmCommissions() {
   const { crmCommissions, crmPrestations, crmCaisse, users, updateCrmCommissionStatus, payerCrmCommission } = useAppContext();
@@ -15,6 +17,11 @@ export function CrmCommissions() {
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
   const [typeFilter, setTypeFilter] = useState<string>('ALL');
+  const now = new Date();
+  const currentYear = now.getFullYear();
+  const currentMonth = now.getMonth() + 1;
+  const [selectedYear, setSelectedYear] = useState(currentYear);
+  const [selectedMonth, setSelectedMonth] = useState(currentMonth);
 
   // Payment Modal
   const [payingCommission, setPayingCommission] = useState<CommissionPrestation | null>(null);
@@ -26,7 +33,28 @@ export function CrmCommissions() {
     ? crmCommissions
     : crmCommissions.filter(c => (c as any).beneficiaire_id === currentUser?.id || (c as any).cree_par === currentUser?.id);
 
+  const commissionPeriod = (commission: CommissionPrestation) => {
+    const prestation = crmPrestations.find(p => p.id === commission.prestation_id);
+    return getYearMonth(
+      commission.date_reglement || prestation?.date_creation || prestation?.date_commande || commission.created_at,
+      currentYear,
+      currentMonth
+    );
+  };
+  const availableYears = Array.from(new Set([
+    currentYear,
+    ...allowedCommissions.map(c => commissionPeriod(c).year)
+  ])).sort((a, b) => b - a);
+  const monthCounts = MONTH_NAMES.map((_, index) =>
+    allowedCommissions.filter(c => {
+      const period = commissionPeriod(c);
+      return period.year === selectedYear && period.month === index + 1;
+    }).length
+  );
+
   const filteredCommissions = allowedCommissions.filter(c => {
+    const period = commissionPeriod(c);
+    if (period.year !== selectedYear || period.month !== selectedMonth) return false;
     const prest = crmPrestations.find(p => p.id === c.prestation_id);
     const ref = prest?.reference || '';
     const matchesSearch =
@@ -124,6 +152,15 @@ export function CrmCommissions() {
           </p>
         </div>
       </div>
+
+      <YearMonthNavigator
+        years={availableYears}
+        selectedYear={selectedYear}
+        selectedMonth={selectedMonth}
+        monthCounts={monthCounts}
+        onYearChange={setSelectedYear}
+        onMonthChange={setSelectedMonth}
+      />
 
       {/* KPI Cards */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '16px', marginBottom: '24px' }}>

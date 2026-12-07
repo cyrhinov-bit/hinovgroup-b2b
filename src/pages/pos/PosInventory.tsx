@@ -7,6 +7,8 @@ import { v4 as uuidv4 } from 'uuid';
 import { todayLocalKey } from '../../lib/dates';
 import { matchesProductSearch } from '../../lib/searchUtils';
 import { barcodeScannerService } from '../../features/products/services/BarcodeScannerService';
+import { YearMonthNavigator } from '../../components/YearMonthNavigator';
+import { getYearMonth, MONTH_NAMES } from '../../lib/period';
 
 export default function PosInventory() {
   const navigate = useNavigate();
@@ -14,6 +16,11 @@ export default function PosInventory() {
   const [showForm, setShowForm] = useState(false);
   const [viewingInventory, setViewingInventory] = useState<IPosInventory | null>(null);
   const [productSearch, setProductSearch] = useState('');
+  const now = new Date();
+  const currentYear = now.getFullYear();
+  const currentMonth = now.getMonth() + 1;
+  const [selectedYear, setSelectedYear] = useState(currentYear);
+  const [selectedMonth, setSelectedMonth] = useState(currentMonth);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   // Douchette : intercepte les rafales scanner même si le focus est dans un
   // champ "Compté", puis filtre la liste sur le code scanné (code-barres /
@@ -115,6 +122,20 @@ export default function PosInventory() {
   };
 
   const inputStyle: React.CSSProperties = { width: '100%', padding: '8px 10px', borderRadius: 'var(--radius-sm)', border: '1px solid var(--color-border)', fontSize: '13px', outline: 'none' };
+  const availableYears = Array.from(new Set([
+    currentYear,
+    ...posInventories.map(inventory => getYearMonth(inventory.date, currentYear, currentMonth).year)
+  ])).sort((a, b) => b - a);
+  const monthCounts = MONTH_NAMES.map((_, index) =>
+    posInventories.filter(inventory => {
+      const period = getYearMonth(inventory.date, currentYear, currentMonth);
+      return period.year === selectedYear && period.month === index + 1;
+    }).length
+  );
+  const periodInventories = posInventories.filter(inventory => {
+    const period = getYearMonth(inventory.date, currentYear, currentMonth);
+    return period.year === selectedYear && period.month === selectedMonth;
+  });
 
   return (
     <div className="pos-page">
@@ -304,6 +325,15 @@ export default function PosInventory() {
         </div>
       )}
       {!showForm && (
+        <>
+        <YearMonthNavigator
+          years={availableYears}
+          selectedYear={selectedYear}
+          selectedMonth={selectedMonth}
+          monthCounts={monthCounts}
+          onYearChange={setSelectedYear}
+          onMonthChange={setSelectedMonth}
+        />
         <div style={{ background: 'white', borderRadius: 'var(--radius-lg)', overflow: 'hidden', boxShadow: '0 1px 3px rgba(0,0,0,0.1)' }}>
           <div className="table-responsive">
 <table style={{ width: '100%', borderCollapse: 'collapse' }}>
@@ -317,7 +347,7 @@ export default function PosInventory() {
             </tr>
           </thead>
           <tbody>
-            {posInventories.sort((a, b) => b.date.localeCompare(a.date)).map(inv => (
+            {[...periodInventories].sort((a, b) => b.date.localeCompare(a.date)).map(inv => (
               <tr key={inv.id} style={{ borderBottom: '1px solid var(--color-surface-alt)' }}>
                 <td style={{ padding: '12px 16px', fontSize: '14px', fontFamily: 'monospace' }}>{inv.reference}</td>
                 <td style={{ padding: '12px 16px', fontSize: '14px' }}>{inv.date}</td>
@@ -343,11 +373,12 @@ export default function PosInventory() {
                 </td>
               </tr>
             ))}
-            {posInventories.length === 0 && <tr><td colSpan={5} style={{ padding: '24px', textAlign: 'center', color: 'var(--color-text-muted)' }}>Aucun inventaire</td></tr>}
+            {periodInventories.length === 0 && <tr><td colSpan={5} style={{ padding: '24px', textAlign: 'center', color: 'var(--color-text-muted)' }}>Aucun inventaire pour ce mois.</td></tr>}
           </tbody>
         </table>
 </div>
       </div>
+      </>
       )}
 
       {deleteModal.isOpen && (

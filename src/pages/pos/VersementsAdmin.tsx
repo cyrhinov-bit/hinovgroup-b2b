@@ -5,6 +5,8 @@ import { useAppContext } from '../../context/AppContext';
 import { Card } from '../../components/ui/Card';
 import { Button } from '../../components/ui/Button';
 import { Badge } from '../../components/ui/Badge';
+import { YearMonthNavigator } from '../../components/YearMonthNavigator';
+import { getYearMonth, MONTH_NAMES } from '../../lib/period';
 import {
   getDossiersFiltres,
   arbitrer,
@@ -61,6 +63,11 @@ export default function VersementsAdmin() {
   const [success, setSuccess] = useState<string | null>(null);
   const [filtreStatut, setFiltreStatut] = useState('');
   const [filtreSearch, setFiltreSearch] = useState('');
+  const now = new Date();
+  const currentYear = now.getFullYear();
+  const currentMonth = now.getMonth() + 1;
+  const [selectedYear, setSelectedYear] = useState(currentYear);
+  const [selectedMonth, setSelectedMonth] = useState(currentMonth);
 
   // Annulation via modale (window.prompt n'existe pas dans Electron)
   const [annulationCible, setAnnulationCible] = useState<DossierVersement | null>(null);
@@ -260,6 +267,8 @@ export default function VersementsAdmin() {
   };
 
   const dossiersFiltres = dossiers.filter(d => {
+    const period = getYearMonth(d.date_versement, currentYear, currentMonth);
+    if (period.year !== selectedYear || period.month !== selectedMonth) return false;
     if (filtreSearch) {
       const search = filtreSearch.toLowerCase();
       return (
@@ -270,6 +279,16 @@ export default function VersementsAdmin() {
     }
     return true;
   });
+  const availableYears = Array.from(new Set([
+    currentYear,
+    ...dossiers.map(d => getYearMonth(d.date_versement, currentYear, currentMonth).year)
+  ])).sort((a, b) => b - a);
+  const monthCounts = MONTH_NAMES.map((_, index) =>
+    dossiers.filter(d => {
+      const period = getYearMonth(d.date_versement, currentYear, currentMonth);
+      return period.year === selectedYear && period.month === index + 1;
+    }).length
+  );
 
   // Statistiques
   const stats = {
@@ -294,6 +313,15 @@ export default function VersementsAdmin() {
       <p style={{ color: 'var(--color-text-secondary)', marginBottom: 24 }}>
         Supervisez tous les versements, les écarts et les litiges
       </p>
+
+      <YearMonthNavigator
+        years={availableYears}
+        selectedYear={selectedYear}
+        selectedMonth={selectedMonth}
+        monthCounts={monthCounts}
+        onYearChange={setSelectedYear}
+        onMonthChange={setSelectedMonth}
+      />
 
       {error && <Card style={{ marginBottom: 16, padding: 12, borderColor: '#EF4444' }}><p style={{ color: '#EF4444', margin: 0 }}>{error}</p></Card>}
       {success && <Card style={{ marginBottom: 16, padding: 12, borderColor: '#10B981' }}><p style={{ color: '#10B981', margin: 0 }}>{success}</p></Card>}

@@ -3,6 +3,8 @@ import { useAppContext } from '../../context/AppContext';
 import { Plus, Trash2 } from 'lucide-react';
 import { v4 as uuidv4 } from 'uuid';
 import { todayLocalKey } from '../../lib/dates';
+import { YearMonthNavigator } from '../../components/YearMonthNavigator';
+import { getYearMonth, MONTH_NAMES } from '../../lib/period';
 
 function SearchableSelect({ options, value, onChange, placeholder, style }: { options: {value: string, label: string}[], value: string, onChange: (v: string) => void, placeholder: string, style?: React.CSSProperties }) {
   const [isOpen, setIsOpen] = useState(false);
@@ -71,6 +73,26 @@ export default function PosSupply() {
   const { posSuppliers, posProducts, posStockEntries, addPosStockEntry, updatePosProduct, updatePosStockEntry, deletePosStockEntry } = useAppContext();
   const [showForm, setShowForm] = useState(false);
   const [form, setForm] = useState({ supplierId: '', notes: '', lines: [{ id: uuidv4(), productId: '', quantity: 1, purchasePrice: 0, total: 0 }] });
+  const now = new Date();
+  const currentYear = now.getFullYear();
+  const currentMonth = now.getMonth() + 1;
+  const [selectedYear, setSelectedYear] = useState(currentYear);
+  const [selectedMonth, setSelectedMonth] = useState(currentMonth);
+
+  const availableYears = Array.from(new Set([
+    currentYear,
+    ...posStockEntries.map(entry => getYearMonth(entry.date, currentYear, currentMonth).year)
+  ])).sort((a, b) => b - a);
+  const monthCounts = MONTH_NAMES.map((_, index) =>
+    posStockEntries.filter(entry => {
+      const period = getYearMonth(entry.date, currentYear, currentMonth);
+      return period.year === selectedYear && period.month === index + 1;
+    }).length
+  );
+  const periodStockEntries = posStockEntries.filter(entry => {
+    const period = getYearMonth(entry.date, currentYear, currentMonth);
+    return period.year === selectedYear && period.month === selectedMonth;
+  });
 
   const addLine = () => setForm({ ...form, lines: [...form.lines, { id: uuidv4(), productId: '', quantity: 1, purchasePrice: 0, total: 0 }] });
   const removeLine = (id: string) => setForm({ ...form, lines: form.lines.filter(l => l.id !== id) });
@@ -204,12 +226,20 @@ export default function PosSupply() {
           </div>
         </div>
       )}
+      <YearMonthNavigator
+        years={availableYears}
+        selectedYear={selectedYear}
+        selectedMonth={selectedMonth}
+        monthCounts={monthCounts}
+        onYearChange={setSelectedYear}
+        onMonthChange={setSelectedMonth}
+      />
       <div style={{ background: 'white', borderRadius: 'var(--radius-lg)', overflow: 'hidden', boxShadow: '0 1px 3px rgba(0,0,0,0.1)' }}>
         <div className="table-responsive">
 <table style={{ width: '100%', borderCollapse: 'collapse' }}>
           <thead><tr style={{ borderBottom: '1px solid var(--color-border)', textAlign: 'left' }}><th style={{ padding: '12px 16px', fontSize: '13px', fontWeight: 600, color: 'var(--color-text-muted)' }}>Référence</th><th style={{ padding: '12px 16px', fontSize: '13px', fontWeight: 600, color: 'var(--color-text-muted)' }}>Date</th><th style={{ padding: '12px 16px', fontSize: '13px', fontWeight: 600, color: 'var(--color-text-muted)' }}>Statut</th><th style={{ padding: '12px 16px', fontSize: '13px', fontWeight: 600, color: 'var(--color-text-muted)', textAlign: 'right' }}>Montant</th><th style={{ padding: '12px 16px', width: '90px' }}></th></tr></thead>
           <tbody>
-            {posStockEntries.sort((a, b) => b.date.localeCompare(a.date)).map(e => (
+            {[...periodStockEntries].sort((a, b) => b.date.localeCompare(a.date)).map(e => (
               <tr key={e.id} style={{ borderBottom: '1px solid var(--color-surface-alt)' }}>
                 <td style={{ padding: '12px 16px', fontSize: '14px', fontFamily: 'monospace' }}>{e.reference}</td>
                 <td style={{ padding: '12px 16px', fontSize: '14px' }}>{e.date}</td>
@@ -224,7 +254,7 @@ export default function PosSupply() {
                 </td>
               </tr>
             ))}
-            {posStockEntries.length === 0 && <tr><td colSpan={5} style={{ padding: '24px', textAlign: 'center', color: 'var(--color-text-muted)' }}>Aucun approvisionnement</td></tr>}
+            {periodStockEntries.length === 0 && <tr><td colSpan={5} style={{ padding: '24px', textAlign: 'center', color: 'var(--color-text-muted)' }}>Aucun approvisionnement pour ce mois.</td></tr>}
           </tbody>
         </table>
 </div>

@@ -9,6 +9,8 @@ import { Search, Plus, RotateCcw, Eye, X, XCircle, Trash2, ArrowLeftRight, Check
 import { todayLocalKey, toLocalDayKey } from '../../lib/dates';
 import type { ExchangeLine } from '../../context/AppContext';
 import { matchesSearchQuery, matchesProductSearch, cleanCode } from '../../lib/searchUtils';
+import { YearMonthNavigator } from '../../components/YearMonthNavigator';
+import { getYearMonth, MONTH_NAMES } from '../../lib/period';
 
 interface ReturnLine {
   productId?: string;
@@ -32,6 +34,11 @@ export default function PosReturns() {
   const [search, setSearch] = useState('');
   const [filterType, setFilterType] = useState<string>('Tous');
   const [filterStatus, setFilterStatus] = useState<string>('Tous');
+  const now = new Date();
+  const currentYear = now.getFullYear();
+  const currentMonth = now.getMonth() + 1;
+  const [selectedYear, setSelectedYear] = useState(currentYear);
+  const [selectedMonth, setSelectedMonth] = useState(currentMonth);
   
   const [showForm, setShowForm] = useState(false);
   const [selectedTxId, setSelectedTxId] = useState('');
@@ -63,12 +70,24 @@ export default function PosReturns() {
 
   const filteredReturns = useMemo(() => {
     return posReturns.filter(r => {
+      const period = getYearMonth(r.date, currentYear, currentMonth);
+      if (period.year !== selectedYear || period.month !== selectedMonth) return false;
       const matchSearch = !search || matchesSearchQuery([r.returnNumber, r.type, r.status, r.notes, r.createdBy, r.date], search);
       const matchType = filterType === 'Tous' || r.type === filterType;
       const matchStatus = filterStatus === 'Tous' || r.status === filterStatus;
       return matchSearch && matchType && matchStatus;
     }).sort((a, b) => b.date.localeCompare(a.date));
-  }, [posReturns, search, filterType, filterStatus]);
+  }, [posReturns, search, filterType, filterStatus, currentYear, currentMonth, selectedYear, selectedMonth]);
+  const availableYears = Array.from(new Set([
+    currentYear,
+    ...posReturns.map(r => getYearMonth(r.date, currentYear, currentMonth).year)
+  ])).sort((a, b) => b - a);
+  const monthCounts = MONTH_NAMES.map((_, index) =>
+    posReturns.filter(r => {
+      const period = getYearMonth(r.date, currentYear, currentMonth);
+      return period.year === selectedYear && period.month === index + 1;
+    }).length
+  );
 
   // KPI Calculations
   const stats = useMemo(() => {
@@ -451,6 +470,15 @@ export default function PosReturns() {
           </div>
         </div>
       )}
+
+      <YearMonthNavigator
+        years={availableYears}
+        selectedYear={selectedYear}
+        selectedMonth={selectedMonth}
+        monthCounts={monthCounts}
+        onYearChange={setSelectedYear}
+        onMonthChange={setSelectedMonth}
+      />
 
       {/* KPI CARDS */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '16px', marginBottom: '24px' }}>

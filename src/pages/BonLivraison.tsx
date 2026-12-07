@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -38,6 +38,8 @@ import { sendDeliveryNoteByMail } from '../lib/mailUtils';
 import { ReportPdfPreview, type ReportPdfPreviewData } from '../components/ReportPdfPreview';
 import { useConfirm } from '../components/ConfirmModal';
 import { CrmUserFilter, CRM_UNASSIGNED_USER } from '../components/crm/CrmUserFilter';
+import { YearMonthNavigator } from '../components/YearMonthNavigator';
+import { getYearMonth, MONTH_NAMES } from '../lib/period';
 
 export function BonLivraison() {
   const navigate = useNavigate();
@@ -76,6 +78,11 @@ export function BonLivraison() {
   const [creatingStandalone, setCreatingStandalone] = useState(false);
   const [selectedUserId, setSelectedUserId] = useState('ALL');
   const isViewingOtherUser = isDirector && selectedUserId !== 'ALL' && selectedUserId !== currentUser?.id;
+  const now = new Date();
+  const currentYear = now.getFullYear();
+  const currentMonth = now.getMonth() + 1;
+  const [selectedYear, setSelectedYear] = useState(currentYear);
+  const [selectedMonth, setSelectedMonth] = useState(currentMonth);
 
   // Identifiants transmis par le devis : l'id est la clé principale, le numéro
   // sert de secours si les identifiants ont été resynchronisés entre-temps.
@@ -83,10 +90,10 @@ export function BonLivraison() {
   const quoteId = rawQuoteId === 'undefined' || rawQuoteId === 'null' ? '' : rawQuoteId;
   const quoteNumberParam = (searchParams.get('quoteNumber') || '').trim();
 
-  const getClientName = (id: string) => {
+  const getClientName = useCallback((id: string) => {
     const c = clients.find((cl) => cl.id === id);
     return c?.company || c?.name || 'Client inconnu';
-  };
+  }, [clients]);
   const getNoteClientName = (note: DeliveryNote) => {
     const c = clients.find((cl) => cl.id === note.clientId);
     return c?.company || c?.name || note.clientName || '—';
@@ -131,6 +138,23 @@ export function BonLivraison() {
       }),
     [notes, currentUser?.role, currentUser?.id, isDirector, selectedUserId],
   );
+  const notePeriod = (note: DeliveryNote) => getYearMonth(note.date || note.createdAt, currentYear, currentMonth);
+  const quotePeriod = (quote: Quote) => getYearMonth(quote.date, currentYear, currentMonth);
+  const availableYears = Array.from(new Set([
+    currentYear,
+    ...visibleNotes.map(note => notePeriod(note).year),
+    ...allowedQuotes.map(quote => quotePeriod(quote).year)
+  ])).sort((a, b) => b - a);
+  const monthCounts = MONTH_NAMES.map((_, index) =>
+    visibleNotes.filter(note => {
+      const period = notePeriod(note);
+      return period.year === selectedYear && period.month === index + 1;
+    }).length +
+    allowedQuotes.filter(quote => {
+      const period = quotePeriod(quote);
+      return quote.status === 'Accepté' && period.year === selectedYear && period.month === index + 1;
+    }).length
+  );
   const canManageNote = (note: DeliveryNote) =>
     !isDirector || (note.commercialId || note.createdBy) === currentUser?.id;
   const canManageQuote = (quote: Quote) => !isDirector || quote.commercialId === currentUser?.id;
@@ -145,11 +169,20 @@ export function BonLivraison() {
       : undefined;
     return byNumber || null;
   }, [allowedQuotes, quoteId, quoteNumberParam]);
+  const periodNotes = sourceQuote
+    ? visibleNotes
+    : visibleNotes.filter(note => {
+        const period = notePeriod(note);
+        return period.year === selectedYear && period.month === selectedMonth;
+      });
 
   const acceptedQuotes = useMemo(() => {
     const term = search.trim().toLowerCase();
     const accepted = allowedQuotes
-      .filter((q) => q.status === 'Accepté')
+      .filter((q) => {
+        const period = getYearMonth(q.date, currentYear, currentMonth);
+        return q.status === 'Accepté' && period.year === selectedYear && period.month === selectedMonth;
+      })
       .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
     if (!term) return accepted;
     return accepted.filter(
@@ -158,7 +191,7 @@ export function BonLivraison() {
         getClientName(q.clientId).toLowerCase().includes(term) ||
         (q.subject || '').toLowerCase().includes(term),
     );
-  }, [allowedQuotes, clients, search]);
+  }, [allowedQuotes, getClientName, search, selectedYear, selectedMonth, currentYear, currentMonth]);
 
   /**
    * BL du devis ciblé : rapprochement par id puis par numéro de devis, et
@@ -518,6 +551,17 @@ export function BonLivraison() {
         </div>
       )}
 
+      {!sourceQuote && (
+        <YearMonthNavigator
+          years={availableYears}
+          selectedYear={selectedYear}
+          selectedMonth={selectedMonth}
+          monthCounts={monthCounts}
+          onYearChange={setSelectedYear}
+          onMonthChange={setSelectedMonth}
+        />
+      )}
+
       {!sourceQuote && !isViewingOtherUser && (
         <>
           {standaloneOpen && (
@@ -872,7 +916,7 @@ export function BonLivraison() {
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px', flexWrap: 'wrap', gap: '8px' }}>
           <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 700 }}>Bons de livraison émis</h3>
           <span style={{ fontSize: '0.8rem', color: 'var(--color-text-muted)' }}>
-            {visibleNotes.length} document(s)
+            {periodNotes.length} document(s)
           </span>
         </div>
 
@@ -888,7 +932,7 @@ export function BonLivraison() {
               </tr>
             </thead>
             <tbody>
-              {visibleNotes.map((note) => (
+              {periodNotes.map((note) => (
                 <tr key={note.id}>
                   <td style={{ fontWeight: 700, color: '#B45309' }}>{note.deliveryNumber}</td>
                   <td>{note.quoteNumber || 'Sans devis'}</td>
@@ -929,7 +973,7 @@ export function BonLivraison() {
                   </td>
                 </tr>
               ))}
-              {!notesLoading && visibleNotes.length === 0 && (
+              {!notesLoading && periodNotes.length === 0 && (
                 <tr>
                   <td colSpan={5} style={{ textAlign: 'center', padding: '24px', color: 'var(--color-text-muted)' }}>
                     Aucun bon de livraison émis.

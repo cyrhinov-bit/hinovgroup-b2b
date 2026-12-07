@@ -13,6 +13,8 @@ import { printReceiptViaIframe } from '../../lib/receiptHtml';
 import type { PosTransaction } from '../../context/AppContext';
 import { matchesSearchQuery } from '../../lib/searchUtils';
 import { getWeekKey, formatWeekLabel, isCurrentWeek, todayLocalKey, toLocalDayKey } from '../../lib/dates';
+import { YearMonthNavigator } from '../../components/YearMonthNavigator';
+import { getYearMonth, MONTH_NAMES } from '../../lib/period';
 import { platform } from '../../platform';
 import { toast } from 'react-hot-toast';
 import { purgePosBrowserToServerTruth, formatPurgeReport, PURGE_TARGET_DAY } from '../../lib/posBrowserPurge';
@@ -23,6 +25,11 @@ export default function PosTransactions() {
   const { confirm } = useConfirm();
   const [search, setSearch] = useState('');
   const [selectedWeekFilter, setSelectedWeekFilter] = useState<string>('all');
+  const now = new Date();
+  const currentYear = now.getFullYear();
+  const currentMonth = now.getMonth() + 1;
+  const [selectedYear, setSelectedYear] = useState(currentYear);
+  const [selectedMonth, setSelectedMonth] = useState(currentMonth);
   const [selectedReceiptData, setSelectedReceiptData] = useState<ReceiptData | null>(null);
   const [showReceiptModal, setShowReceiptModal] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
@@ -73,6 +80,8 @@ export default function PosTransactions() {
 
   const filtered = useMemo(() => {
     return posTransactions.filter(t => {
+      const period = getYearMonth(t.date, currentYear, currentMonth);
+      if (period.year !== selectedYear || period.month !== selectedMonth) return false;
       if (!search || !search.trim()) return true;
       return matchesSearchQuery([
         t.transactionNumber, 
@@ -82,7 +91,17 @@ export default function PosTransactions() {
         t.lines?.map(l => l.description).join(' ')
       ], search);
     }).sort((a, b) => b.date.localeCompare(a.date));
-  }, [posTransactions, search]);
+  }, [posTransactions, search, currentYear, currentMonth, selectedYear, selectedMonth]);
+  const availableYears = Array.from(new Set([
+    currentYear,
+    ...posTransactions.map(t => getYearMonth(t.date, currentYear, currentMonth).year)
+  ])).sort((a, b) => b - a);
+  const monthCounts = MONTH_NAMES.map((_, index) =>
+    posTransactions.filter(t => {
+      const period = getYearMonth(t.date, currentYear, currentMonth);
+      return period.year === selectedYear && period.month === index + 1;
+    }).length
+  );
 
   // H4 : une vente sans ligne de paiement n'est JAMAIS imputée aux espèces par
   // défaut (tiroir surévalué) — elle est marquée « Non ventilé » et comptée à 0.
@@ -373,6 +392,21 @@ export default function PosTransactions() {
           )}
         </div>
       </div>
+
+      <YearMonthNavigator
+        years={availableYears}
+        selectedYear={selectedYear}
+        selectedMonth={selectedMonth}
+        monthCounts={monthCounts}
+        onYearChange={year => {
+          setSelectedYear(year);
+          setSelectedWeekFilter('all');
+        }}
+        onMonthChange={month => {
+          setSelectedMonth(month);
+          setSelectedWeekFilter('all');
+        }}
+      />
 
       {/* Cartes de synthèse financière pour la sélection active */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '14px', marginBottom: '20px' }}>

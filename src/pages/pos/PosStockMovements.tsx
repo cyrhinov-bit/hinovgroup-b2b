@@ -2,6 +2,8 @@ import React, { useState, useMemo } from 'react';
 import { Package, Search, Filter, ArrowUpRight, ArrowDownRight, Calendar, User, RefreshCw } from 'lucide-react';
 import { useAppContext } from '../../context/AppContext';
 import { matchesSearchQuery } from '../../lib/searchUtils';
+import { YearMonthNavigator } from '../../components/YearMonthNavigator';
+import { getYearMonth, MONTH_NAMES } from '../../lib/period';
 
 
 export default function PosStockMovements() {
@@ -12,6 +14,11 @@ export default function PosStockMovements() {
   const [searchTerm, setSearchTerm] = useState('');
   const [typeFilter, setTypeFilter] = useState<string>('all');
   const [dateFilter, setDateFilter] = useState('');
+  const now = new Date();
+  const currentYear = now.getFullYear();
+  const currentMonth = now.getMonth() + 1;
+  const [selectedYear, setSelectedYear] = useState(currentYear);
+  const [selectedMonth, setSelectedMonth] = useState(currentMonth);
   const [isRebuilding, setIsRebuilding] = useState(false);
 
   const rebuildHistory = async () => {
@@ -102,6 +109,8 @@ export default function PosStockMovements() {
     return (posStockMovements || [])
       .filter(movement => {
         if (!movement) return false;
+        const period = getYearMonth(String(movement.date || ''), currentYear, currentMonth);
+        if (period.year !== selectedYear || period.month !== selectedMonth) return false;
         const product = posProducts?.find(p => p.id === movement.productId);
         const matchesSearch = !searchTerm || matchesSearchQuery(
           [product?.name, product?.reference, movement.reference, movement.notes, movement.type, movement.createdBy],
@@ -127,7 +136,17 @@ export default function PosStockMovements() {
         const dateB = b?.date ? new Date(b.date).getTime() : 0;
         return dateB - dateA;
       });
-  }, [posStockMovements, posProducts, searchTerm, typeFilter, dateFilter]);
+  }, [posStockMovements, posProducts, searchTerm, typeFilter, dateFilter, currentYear, currentMonth, selectedYear, selectedMonth]);
+  const availableYears = Array.from(new Set([
+    currentYear,
+    ...(posStockMovements || []).map(m => getYearMonth(String(m.date || ''), currentYear, currentMonth).year)
+  ])).sort((a, b) => b - a);
+  const monthCounts = MONTH_NAMES.map((_, index) =>
+    (posStockMovements || []).filter(m => {
+      const period = getYearMonth(String(m.date || ''), currentYear, currentMonth);
+      return period.year === selectedYear && period.month === index + 1;
+    }).length
+  );
 
   const getTypeStyle = (type: string, quantity: number) => {
     if (quantity > 0) return { color: 'var(--color-success)', bg: 'var(--color-success-tint)' };
@@ -155,6 +174,21 @@ export default function PosStockMovements() {
           {isRebuilding ? 'Génération...' : 'Reconstruire le passé'}
         </button>
       </div>
+
+      <YearMonthNavigator
+        years={availableYears}
+        selectedYear={selectedYear}
+        selectedMonth={selectedMonth}
+        monthCounts={monthCounts}
+        onYearChange={year => {
+          setSelectedYear(year);
+          setDateFilter('');
+        }}
+        onMonthChange={month => {
+          setSelectedMonth(month);
+          setDateFilter('');
+        }}
+      />
 
       <div className="card" style={{ marginBottom: 'var(--spacing-4)' }}>
         <div style={{ display: 'flex', gap: 'var(--spacing-3)', flexWrap: 'wrap' }}>
@@ -202,7 +236,14 @@ export default function PosStockMovements() {
               <input
                 type="date"
                 value={dateFilter}
-                onChange={(e) => setDateFilter(e.target.value)}
+                onChange={(e) => {
+                  setDateFilter(e.target.value);
+                  if (e.target.value) {
+                    const period = getYearMonth(e.target.value, currentYear, currentMonth);
+                    setSelectedYear(period.year);
+                    setSelectedMonth(period.month);
+                  }
+                }}
                 style={{
                   width: '100%',
                   padding: '10px 12px 10px 36px',

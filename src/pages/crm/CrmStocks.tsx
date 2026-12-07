@@ -5,6 +5,8 @@ import { useAppContext } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import { useConfirm } from '../../components/ConfirmModal';
 import { CrmUserFilter, CRM_UNASSIGNED_USER } from '../../components/crm/CrmUserFilter';
+import { YearMonthNavigator } from '../../components/YearMonthNavigator';
+import { getYearMonth, MONTH_NAMES } from '../../lib/period';
 import type { CatalogueArticle } from '../../types/crmModules';
 
 interface ArticleFormData {
@@ -44,6 +46,11 @@ export function CrmStocks() {
   const [adjustMotif, setAdjustMotif] = useState<string>('');
   // History modal (journal des mouvements, lecture seule)
   const [historyArticle, setHistoryArticle] = useState<CatalogueArticle | null>(null);
+  const now = new Date();
+  const currentYear = now.getFullYear();
+  const currentMonth = now.getMonth() + 1;
+  const [historyYear, setHistoryYear] = useState(currentYear);
+  const [historyMonth, setHistoryMonth] = useState(currentMonth);
 
   const [formData, setFormData] = useState<ArticleFormData>({
     code_article: '',
@@ -79,6 +86,25 @@ export function CrmStocks() {
   const valVenteTotal = ownerArticles.reduce((sum, a) => sum + (a.quantite_stock || 0) * (a.prix_unitaire_vente || 0), 0);
   const margePotentielle = valVenteTotal - valAchatTotal;
   const alertesCount = ownerArticles.filter(a => (a.quantite_stock || 0) <= (a.seuil_alerte || 5)).length;
+  const articleHistory = historyArticle
+    ? crmStockMouvements.filter(m => m.article_id === historyArticle.id)
+    : [];
+  const historyYears = Array.from(new Set([
+    currentYear,
+    ...articleHistory.map(m => getYearMonth(m.created_at, currentYear, currentMonth).year)
+  ])).sort((a, b) => b - a);
+  const historyMonthCounts = MONTH_NAMES.map((_, index) =>
+    articleHistory.filter(m => {
+      const period = getYearMonth(m.created_at, currentYear, currentMonth);
+      return period.year === historyYear && period.month === index + 1;
+    }).length
+  );
+  const periodHistory = articleHistory
+    .filter(m => {
+      const period = getYearMonth(m.created_at, currentYear, currentMonth);
+      return period.year === historyYear && period.month === historyMonth;
+    })
+    .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
 
   const handleOpenAdd = () => {
     if (isViewingOtherUser) return;
@@ -433,7 +459,11 @@ export function CrmStocks() {
                         <button
                           className="icon-button"
                           title="Historique des mouvements"
-                          onClick={() => setHistoryArticle(art)}
+                          onClick={() => {
+                            setHistoryArticle(art);
+                            setHistoryYear(currentYear);
+                            setHistoryMonth(currentMonth);
+                          }}
                           style={{ color: 'var(--color-text-muted)' }}
                         >
                           <History size={14} />
@@ -644,10 +674,16 @@ export function CrmStocks() {
             <p style={{ fontSize: '0.85rem', color: 'var(--color-text-muted)', marginBottom: '16px' }}>
               <strong>{historyArticle.designation}</strong> ({historyArticle.code_article}) — stock actuel : <strong>{historyArticle.quantite_stock || 0}</strong>
             </p>
+            <YearMonthNavigator
+              years={historyYears}
+              selectedYear={historyYear}
+              selectedMonth={historyMonth}
+              monthCounts={historyMonthCounts}
+              onYearChange={setHistoryYear}
+              onMonthChange={setHistoryMonth}
+            />
             {(() => {
-              const moves = crmStockMouvements
-                .filter(m => m.article_id === historyArticle.id)
-                .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+              const moves = periodHistory;
               const typeStyle: Record<string, { bg: string; color: string; label: string }> = {
                 CREATION: { bg: 'rgba(37, 99, 235, 0.12)', color: '#2563EB', label: 'Création' },
                 ENTREE: { bg: 'rgba(16, 185, 129, 0.12)', color: '#10B981', label: 'Entrée' },
