@@ -264,6 +264,7 @@ function App() {
                     <Route path="rapports-hebdo" element={<Navigate to="/crm/rapports" replace />} />
                     <Route path="crm/modules" element={<RequireRole roles={['Directeur', 'Directeur adjoint', 'SuperAdmin']}><CrmModulesManager /></RequireRole>} />
                     <Route path="crm/menu-order" element={<RequireCrmModule moduleKey="crmMenuOrderEnabled"><CrmMenuOrganizer /></RequireCrmModule>} />
+                    <Route path="crm/parametres-ia" element={<RequireCrmRole roles={['Directeur', 'Directeur adjoint', 'Responsable', 'Commercial', 'SuperAdmin']}><GeminiSettings /></RequireCrmRole>} />
 
                     {/* Commercial routes (Commercial uniquement : le SuperAdmin n'y bascule plus) */}
                     <Route path="commercial" element={<RequireRole roles={['Commercial']}><DashboardCommercial /></RequireRole>} />

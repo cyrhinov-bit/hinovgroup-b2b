@@ -4,6 +4,7 @@ import { Sidebar } from './Sidebar';
 import { Outlet, useLocation } from 'react-router-dom';
 import { useAppContext } from '../context/AppContext';
 import WebReceiptPrinter from './pos/WebReceiptPrinter';
+import { CrmGeminiAssistant } from './crm/CrmGeminiAssistant';
 
 export function Layout() {
   const location = useLocation();
@@ -32,6 +33,7 @@ export function Layout() {
           <Outlet />
         </div>
       </div>
+      {!location.pathname.startsWith('/pos') && <CrmGeminiAssistant />}
     </div>
   );
 }

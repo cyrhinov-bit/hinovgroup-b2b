@@ -48,7 +48,7 @@ serve(async (req: Request) => {
     }
 
     const genAI = new GoogleGenerativeAI(apiKey);
-    const model = genAI.getGenerativeModel({ model: "gemini-1.5-flash" }); // Using a fast model
+    const model = genAI.getGenerativeModel({ model: "gemini-4-hydrogen" });
 
     const prompt = `
 Tu es un assistant expert en rédaction de rapports d'activité professionnels.

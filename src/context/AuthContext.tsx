@@ -3,6 +3,7 @@ import type { ReactNode } from 'react';
 import { isValidPin, normalizeEmail } from '@/shared';
 import { supabase } from '../lib/supabase';
 import { queueSyncAction } from '../lib/sync';
+import { loadUserGeminiKey } from '../lib/geminiKey';
 import type { User } from './AppContext';
 import { getUserThemeColor, applyTheme } from '../lib/theme';
 
@@ -35,6 +36,14 @@ const withAuthTimeout = async <T = any,>(promiseOrThenable: any, ms: number = 25
     clearTimeout(timer);
   }
 };
+
+async function hydrateGeminiKey(userId: string): Promise<void> {
+  try {
+    await withAuthTimeout(loadUserGeminiKey(userId), 2500);
+  } catch (error) {
+    console.warn('[AuthContext] Impossible de charger la clé Gemini du compte :', error);
+  }
+}
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   // Récupération synchrone immédiate du dernier profil connecté pour un démarrage 0ms
@@ -172,7 +181,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           lastLogin: data.last_login,
           active: data.active !== false,
           photo: data.photo || undefined,
-          geminiApiKey: data.gemini_api_key || undefined,
           posReturnsEnabled: resolveBool(data.pos_returns_enabled, cachedUser?.posReturnsEnabled, false),
           posCatalogueEnabled: resolveBool(data.pos_catalogue_enabled, cachedUser?.posCatalogueEnabled, false),
           posSupplyEnabled: resolveBool(data.pos_supply_enabled, cachedUser?.posSupplyEnabled, false),
@@ -193,6 +201,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           crmMenuOrderEnabled: resolveBool(data.crm_menu_order_enabled, cachedUser?.crmMenuOrderEnabled, isDir)
         };
 
+        await hydrateGeminiKey(userId);
         setCurrentUser(userObj);
         localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(userObj));
         setLoading(false);
@@ -360,7 +369,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           lastLogin: new Date().toISOString(),
           active: profile.active !== false,
           photo: profile.photo || undefined,
-          geminiApiKey: profile.gemini_api_key || undefined,
           posReturnsEnabled: resolveBool(profile.pos_returns_enabled, cachedUser?.posReturnsEnabled, false),
           posCatalogueEnabled: resolveBool(profile.pos_catalogue_enabled, cachedUser?.posCatalogueEnabled, false),
           posSupplyEnabled: resolveBool(profile.pos_supply_enabled, cachedUser?.posSupplyEnabled, false),
@@ -380,6 +388,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           crmTeamReportsEnabled: resolveBool(profile.crm_team_reports_enabled, cachedUser?.crmTeamReportsEnabled, isDir),
           crmMenuOrderEnabled: resolveBool(profile.crm_menu_order_enabled, cachedUser?.crmMenuOrderEnabled, isDir)
         };
+        await hydrateGeminiKey(profile.id);
         logoutRequestedRef.current = false;
         setCurrentUser(userObj);
         localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(userObj));

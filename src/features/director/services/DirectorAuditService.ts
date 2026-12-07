@@ -1,4 +1,4 @@
-import { getUserGeminiKey } from '../../../lib/geminiKey';
+import { GEMINI_MODEL, getUserGeminiKey } from '../../../lib/geminiKey';
 import type { PosProduct, PosTransaction, PosCashSession, PosReturn, User } from '../../../context/AppContext';
 import type { PosMagasin, PosStockTransfer } from '../../../types/posMagasins';
 import { DEFAULT_MAGASIN } from '../../pos/services/PosMagasinService';
@@ -422,7 +422,7 @@ INSTRUCTIONS DE RÉDACTION :
 
   try {
     const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${encodeURIComponent(userApiKey)}`,
+      `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(userApiKey)}`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

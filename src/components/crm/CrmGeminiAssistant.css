@@ -1,0 +1,385 @@
+.crm-gemini-assistant {
+  position: relative;
+  z-index: 1500;
+}
+
+.crm-gemini-fab {
+  position: fixed;
+  right: 24px;
+  bottom: 24px;
+  z-index: 1501;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  min-height: 54px;
+  padding: 0 19px;
+  border: 0;
+  border-radius: 999px;
+  background: linear-gradient(135deg, #7c3aed 0%, #4f46e5 100%);
+  box-shadow: 0 8px 26px rgba(79, 70, 229, 0.34);
+  color: #fff;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+  transition: transform 0.18s ease, box-shadow 0.18s ease;
+}
+
+.crm-gemini-fab:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 11px 30px rgba(79, 70, 229, 0.4);
+}
+
+.crm-gemini-fab.open {
+  width: 48px;
+  min-height: 48px;
+  padding: 0;
+}
+
+.crm-gemini-panel {
+  position: fixed;
+  right: 24px;
+  bottom: 90px;
+  z-index: 1502;
+  display: flex;
+  flex-direction: column;
+  width: min(430px, calc(100vw - 32px));
+  height: min(660px, calc(100vh - 116px));
+  overflow: hidden;
+  border: 1px solid #e2e8f0;
+  border-radius: 18px;
+  background: #fff;
+  box-shadow: 0 18px 60px rgba(15, 23, 42, 0.24);
+  color: #0f172a;
+}
+
+.crm-gemini-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px 15px;
+  background: linear-gradient(115deg, #5b21b6 0%, #4338ca 100%);
+  color: #fff;
+}
+
+.crm-gemini-heading {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.crm-gemini-avatar {
+  display: inline-flex;
+  flex: 0 0 38px;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.18);
+}
+
+.crm-gemini-heading h2 {
+  margin: 0;
+  font-size: 0.98rem;
+  font-weight: 750;
+}
+
+.crm-gemini-heading span:not(.crm-gemini-avatar) {
+  display: block;
+  margin-top: 2px;
+  color: rgba(255, 255, 255, 0.8);
+  font-size: 0.72rem;
+}
+
+.crm-gemini-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.crm-gemini-icon-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: #fff;
+  cursor: pointer;
+}
+
+.crm-gemini-icon-button:hover {
+  background: rgba(255, 255, 255, 0.18);
+}
+
+.crm-gemini-privacy {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 13px;
+  border-bottom: 1px solid #e2e8f0;
+  background: #f8fafc;
+  color: #475569;
+  font-size: 0.72rem;
+  line-height: 1.4;
+}
+
+.crm-gemini-privacy svg {
+  flex: 0 0 auto;
+  color: #0f766e;
+}
+
+.crm-gemini-key-notice {
+  display: flex;
+  gap: 11px;
+  margin: 12px 12px 0;
+  padding: 12px;
+  border: 1px solid #c4b5fd;
+  border-radius: 12px;
+  background: #f5f3ff;
+  color: #4c1d95;
+}
+
+.crm-gemini-key-notice > svg {
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+
+.crm-gemini-key-notice strong {
+  font-size: 0.87rem;
+}
+
+.crm-gemini-key-notice p {
+  margin: 4px 0 9px;
+  color: #5b5570;
+  font-size: 0.78rem;
+  line-height: 1.4;
+}
+
+.crm-gemini-key-notice button {
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 7px;
+  background: #6d28d9;
+  color: #fff;
+  font: inherit;
+  font-size: 0.78rem;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.crm-gemini-data-warning {
+  margin: 10px 12px 0;
+  padding: 8px 10px;
+  border: 1px solid #fde68a;
+  border-radius: 8px;
+  background: #fffbeb;
+  color: #92400e;
+  font-size: 0.73rem;
+  line-height: 1.4;
+}
+
+.crm-gemini-messages {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 13px;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 15px 13px;
+  background: #f8fafc;
+  overscroll-behavior: contain;
+}
+
+.crm-gemini-message {
+  display: flex;
+  flex-direction: column;
+  max-width: 92%;
+}
+
+.crm-gemini-message.assistant {
+  align-self: flex-start;
+}
+
+.crm-gemini-message.user {
+  align-self: flex-end;
+  align-items: flex-end;
+}
+
+.crm-gemini-answer {
+  padding: 11px 13px;
+  border: 1px solid #e2e8f0;
+  border-radius: 14px 14px 14px 4px;
+  background: #fff;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.04);
+  overflow-wrap: anywhere;
+}
+
+.crm-gemini-answer .ai-response-container {
+  font-size: 0.84rem;
+}
+
+.crm-gemini-question {
+  padding: 10px 13px;
+  border-radius: 14px 14px 4px 14px;
+  background: #5b21b6;
+  color: #fff;
+  font-size: 0.86rem;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.crm-gemini-message time {
+  margin: 4px 4px 0;
+  color: #94a3b8;
+  font-size: 0.66rem;
+}
+
+.crm-gemini-thinking {
+  display: flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 8px;
+  padding: 9px 12px;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  background: #fff;
+  color: #64748b;
+  font-size: 0.78rem;
+}
+
+.crm-gemini-spin {
+  animation: crm-gemini-spin 0.9s linear infinite;
+}
+
+@keyframes crm-gemini-spin {
+  to { transform: rotate(360deg); }
+}
+
+.crm-gemini-suggestions {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 7px;
+  margin-top: auto;
+}
+
+.crm-gemini-suggestions > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: #64748b;
+  font-size: 0.73rem;
+  font-weight: 650;
+}
+
+.crm-gemini-suggestions button {
+  padding: 7px 10px;
+  border: 1px solid #ddd6fe;
+  border-radius: 10px;
+  background: #fff;
+  color: #5b21b6;
+  font: inherit;
+  font-size: 0.75rem;
+  text-align: left;
+  cursor: pointer;
+}
+
+.crm-gemini-suggestions button:hover {
+  background: #f5f3ff;
+}
+
+.crm-gemini-composer {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  padding: 10px 12px 4px;
+  border-top: 1px solid #e2e8f0;
+  background: #fff;
+}
+
+.crm-gemini-composer textarea {
+  flex: 1;
+  min-width: 0;
+  max-height: 110px;
+  resize: vertical;
+  padding: 10px 11px;
+  border: 1px solid #cbd5e1;
+  border-radius: 11px;
+  outline: none;
+  color: #0f172a;
+  font: inherit;
+  font-size: 0.85rem;
+  line-height: 1.4;
+}
+
+.crm-gemini-composer textarea:focus {
+  border-color: #7c3aed;
+  box-shadow: 0 0 0 3px rgba(124, 58, 237, 0.12);
+}
+
+.crm-gemini-composer textarea:disabled {
+  background: #f1f5f9;
+  cursor: not-allowed;
+}
+
+.crm-gemini-composer > button {
+  display: inline-flex;
+  flex: 0 0 40px;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  border: 0;
+  border-radius: 11px;
+  background: #5b21b6;
+  color: #fff;
+  cursor: pointer;
+}
+
+.crm-gemini-composer > button:disabled {
+  background: #cbd5e1;
+  cursor: not-allowed;
+}
+
+.crm-gemini-footer {
+  padding: 2px 12px 8px;
+  background: #fff;
+  color: #94a3b8;
+  font-size: 0.65rem;
+  text-align: center;
+}
+
+@media (max-width: 600px) {
+  .crm-gemini-fab {
+    right: 15px;
+    bottom: 15px;
+    min-height: 49px;
+    padding: 0 15px;
+  }
+
+  .crm-gemini-fab.open {
+    width: 45px;
+    min-height: 45px;
+  }
+
+  .crm-gemini-panel {
+    right: 10px;
+    bottom: 72px;
+    width: calc(100vw - 20px);
+    height: min(690px, calc(100dvh - 86px));
+    border-radius: 15px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .crm-gemini-fab {
+    transition: none;
+  }
+}

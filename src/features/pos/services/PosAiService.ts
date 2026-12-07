@@ -1,4 +1,4 @@
-import { getUserGeminiKey } from '../../../lib/geminiKey';
+import { GEMINI_MODEL, getUserGeminiKey } from '../../../lib/geminiKey';
 import type { PosProduct } from '../../../context/AppContext';
 
 export interface ParsedOrderItem {
@@ -178,7 +178,7 @@ Génère UNIQUEMENT un objet JSON valide (sans formatage markdown) avec cette st
   if (userApiKey) {
     try {
       const response = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${encodeURIComponent(userApiKey)}`,
+        `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(userApiKey)}`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -299,7 +299,7 @@ Génère UNIQUEMENT un objet JSON valide (sans aucun formatage markdown) avec ce
   if (userApiKey) {
     try {
       const response = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${encodeURIComponent(userApiKey)}`,
+        `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(userApiKey)}`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },

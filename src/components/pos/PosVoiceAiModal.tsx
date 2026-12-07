@@ -438,12 +438,15 @@ export default function PosVoiceAiModal({
                   variant="primary"
                   size="sm"
                   disabled={!apiKeyInput.trim()}
-                  onClick={() => {
-                    if (userId) {
-                      setUserGeminiKey(userId, apiKeyInput);
+                  onClick={async () => {
+                    if (!userId) return;
+                    try {
+                      await setUserGeminiKey(userId, apiKeyInput);
+                      toast.success('Clé API enregistrée avec succès !');
+                      setShowKeyConfig(false);
+                    } catch (error) {
+                      toast.error(error instanceof Error ? error.message : 'Impossible d’enregistrer la clé API.');
                     }
-                    toast.success('Clé API enregistrée avec succès !');
-                    setShowKeyConfig(false);
                   }}
                 >
                   Enregistrer

@@ -5,8 +5,8 @@ import { getUserGeminiKey, setUserGeminiKey, testGeminiApiKey } from '../lib/gem
 import './GeminiSettings.css';
 
 export function GeminiSettings() {
-  const { currentUser, updateCurrentUser } = useAuth();
-  const [apiKey, setApiKey] = useState(() => currentUser?.geminiApiKey || getUserGeminiKey(currentUser?.id));
+  const { currentUser } = useAuth();
+  const [apiKey, setApiKey] = useState(() => getUserGeminiKey(currentUser?.id));
   const [showKey, setShowKey] = useState(false);
   const [isTesting, setIsTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ success: boolean; message: string } | null>(null);
@@ -14,8 +14,7 @@ export function GeminiSettings() {
 
   useEffect(() => {
     if (currentUser?.id) {
-      const savedKey = currentUser.geminiApiKey || getUserGeminiKey(currentUser.id);
-      setApiKey(savedKey);
+      setApiKey(getUserGeminiKey(currentUser.id));
     }
   }, [currentUser]);
 
@@ -39,12 +38,20 @@ export function GeminiSettings() {
     }
   };
 
-  const handleSave = () => {
+  const handleSave = async () => {
     if (!currentUser?.id) return;
-    setUserGeminiKey(currentUser.id, apiKey);
-    updateCurrentUser({ geminiApiKey: apiKey.trim() });
-    setSaveSuccess(true);
-    setTimeout(() => setSaveSuccess(false), 4000);
+    setTestResult(null);
+    try {
+      await setUserGeminiKey(currentUser.id, apiKey);
+      setSaveSuccess(true);
+      setTimeout(() => setSaveSuccess(false), 4000);
+    } catch (error) {
+      setSaveSuccess(false);
+      setTestResult({
+        success: false,
+        message: error instanceof Error ? error.message : 'Impossible d’enregistrer la clé Gemini.'
+      });
+    }
   };
 
   return (
@@ -55,7 +62,7 @@ export function GeminiSettings() {
           Paramètres Gemini IA (Personnel)
         </h2>
         <p style={{ color: 'var(--color-text-muted)', margin: '4px 0 0' }}>
-          Configurez votre propre clé API Google Gemini pour alimenter vos synthèses hebdomadaires et fonctionnalités d'assistance IA.
+          Configurez votre clé API Google Gemini pour vos fonctionnalités d'assistance IA, notamment le chat flottant du CRM.
         </p>
       </div>
 
@@ -125,7 +132,7 @@ export function GeminiSettings() {
           </div>
 
           <p style={{ fontSize: '0.8rem', color: '#64748B', marginTop: '6px' }}>
-            🔒 Votre clé est stockée uniquement sur cet appareil. Chaque collaborateur utilise son propre quota Gemini.
+            🔒 La clé est enregistrée dans un espace privé Supabase lié à votre compte et sera restaurée après une reconnexion.
           </p>
         </div>
 
@@ -141,7 +148,7 @@ export function GeminiSettings() {
         {saveSuccess && (
           <div className="gemini-status-badge success">
             <CheckCircle2 size={18} />
-            <span>Votre clé API Gemini a été enregistrée avec succès pour votre compte !</span>
+            <span>{apiKey.trim() ? 'Votre clé API Gemini a été enregistrée pour votre compte.' : 'Votre clé API Gemini a été supprimée de votre compte.'}</span>
           </div>
         )}
 

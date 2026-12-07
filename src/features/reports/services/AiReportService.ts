@@ -1,5 +1,5 @@
 import { supabase } from '../../../lib/supabase';
-import { getUserGeminiKey } from '../../../lib/geminiKey';
+import { GEMINI_MODEL, getUserGeminiKey } from '../../../lib/geminiKey';
 import type { V2Task } from '../../../context/AppContext';
 
 export interface AiWeeklySynthesisResult {
@@ -78,7 +78,7 @@ Génère la réponse au format JSON brut valide (sans bloc markdown) avec exacte
   if (userApiKey) {
     try {
       const geminiRes = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${encodeURIComponent(userApiKey)}`,
+        `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(userApiKey)}`,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
