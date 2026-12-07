@@ -29,6 +29,17 @@ import { SUP_INVOICE_STATUSES, SUP_PAYMENT_METHODS, SUP_ATTACHMENT_MAX_BYTES } f
 
 type Tab = 'invoices' | 'suppliers';
 
+interface AnnualSupplierSummary {
+  key: string;
+  name: string;
+  invoiceCount: number;
+  invoiced: number;
+  paidDuringYear: number;
+  remaining: number;
+  dueDuringYear: number;
+  overdue: number;
+}
+
 const MONTH_NAMES = [
   { num: 1, name: 'Janvier', short: 'Jan' },
   { num: 2, name: 'Février', short: 'Fév' },
@@ -234,49 +245,87 @@ function SupFacturesInner() {
 
   // KPIs annuels globaux (exercice sélectionné, tous mois confondus)
   const annual = useMemo(() => {
-    const active = yearInvoices.filter((i) => i.status !== 'ANNULÉE');
+    const activeOwnerInvoices = ownerInvoices.filter((i) => i.status !== 'ANNULÉE' && i.status !== 'BROUILLON');
+    const active = yearInvoices.filter((i) => i.status !== 'ANNULÉE' && i.status !== 'BROUILLON');
+    const ownerInvoiceIds = new Set(activeOwnerInvoices.map((invoice) => invoice.id));
     const total = active.reduce((s, i) => s + (Number(i.amountTtc) || 0), 0);
-    const paid = active.reduce((s, i) => s + paidForInvoice(i.id), 0);
-    const late = active.filter((i) => effectiveStatus(i) === 'EN_RETARD');
-    const lateAmount = late.reduce((s, i) => s + Math.max(0, (Number(i.amountTtc) || 0) - paidForInvoice(i.id)), 0);
+    const paid = payments
+      .filter((payment) => ownerInvoiceIds.has(payment.invoiceId) && (payment.paymentDate || '').startsWith(`${selectedYear}-`))
+      .reduce((sum, payment) => sum + (Number(payment.amount) || 0), 0);
+    const rest = active.reduce((sum, invoice) => sum + Math.max(0, (Number(invoice.amountTtc) || 0) - paidForInvoice(invoice.id)), 0);
+    const late = activeOwnerInvoices.filter(
+      (invoice) => !!invoice.dueDate && invoice.dueDate < todayStr() && (Number(invoice.amountTtc) || 0) > paidForInvoice(invoice.id),
+    );
+    const lateAmount = late.reduce((sum, invoice) => sum + Math.max(0, (Number(invoice.amountTtc) || 0) - paidForInvoice(invoice.id)), 0);
     const avg = active.length > 0 ? total / active.length : 0;
     const series = MONTH_NAMES.map((m) => {
       const inMonth = active.filter((i) => issuePeriod(i.issueDate).m === m.num);
       const v1 = inMonth.reduce((s, i) => s + (Number(i.amountTtc) || 0), 0);
       const prefix = `${selectedYear}-${String(m.num).padStart(2, '0')}`;
-      const ownerInvoiceIds = new Set(ownerInvoices.map((invoice) => invoice.id));
       const v2 = payments
         .filter((p) => ownerInvoiceIds.has(p.invoiceId) && (p.paymentDate || '').startsWith(prefix))
         .reduce((s, p) => s + (Number(p.amount) || 0), 0);
       return { label: m.short, v1, v2 };
     });
-    const bySupplier = new Map<string, { name: string; total: number; paid: number; count: number }>();
-    for (const i of active) {
-      const key = i.supplierName || '—';
-      const cur = bySupplier.get(key) || { name: key, total: 0, paid: 0, count: 0 };
-      cur.total += Number(i.amountTtc) || 0;
-      cur.paid += paidForInvoice(i.id);
-      cur.count += 1;
-      bySupplier.set(key, cur);
-    }
-    const topSuppliers = Array.from(bySupplier.values())
-      .map((t) => ({ ...t, rest: Math.max(0, t.total - t.paid) }))
-      .sort((a, b) => b.total - a.total)
-      .slice(0, 5);
     return {
       count: active.length,
       total,
       paid,
-      rest: Math.max(0, total - paid),
+      rest,
       lateCount: late.length,
       lateAmount,
       avg,
       series,
-      topSuppliers,
-      recoveryRate: total > 0 ? ((paid / total) * 100).toFixed(1) : '0',
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [yearInvoices, payments, selectedYear]);
+  }, [ownerInvoices, yearInvoices, payments, selectedYear]);
+
+  const annualBySupplier = useMemo(() => {
+    const summaries = new Map<string, AnnualSupplierSummary>();
+    const ensureSummary = (invoice: SupInvoice) => {
+      const name = supplierNameOf(invoice.supplierId) || invoice.supplierName || '—';
+      const key = invoice.supplierId || `name:${name.trim().toLocaleLowerCase()}`;
+      let summary = summaries.get(key);
+      if (!summary) {
+        summary = { key, name, invoiceCount: 0, invoiced: 0, paidDuringYear: 0, remaining: 0, dueDuringYear: 0, overdue: 0 };
+        summaries.set(key, summary);
+      }
+      return summary;
+    };
+    const activeInvoices = ownerInvoices.filter((invoice) => invoice.status !== 'ANNULÉE' && invoice.status !== 'BROUILLON');
+    const yearlyInvoices = activeInvoices.filter((invoice) => issuePeriod(invoice.issueDate).y === selectedYear);
+
+    yearlyInvoices.forEach((invoice) => {
+      const summary = ensureSummary(invoice);
+      const amount = Number(invoice.amountTtc) || 0;
+      const remaining = Math.max(0, amount - paidForInvoice(invoice.id));
+      summary.invoiceCount += 1;
+      summary.invoiced += amount;
+      summary.remaining += remaining;
+    });
+
+    activeInvoices.forEach((invoice) => {
+      const remaining = Math.max(0, (Number(invoice.amountTtc) || 0) - paidForInvoice(invoice.id));
+      if (remaining <= 0 || !invoice.dueDate) return;
+      const summary = ensureSummary(invoice);
+      if (invoice.dueDate.startsWith(`${selectedYear}-`)) summary.dueDuringYear += remaining;
+      if (invoice.dueDate < todayStr()) summary.overdue += remaining;
+    });
+
+    const invoiceById = new Map(activeInvoices.map((invoice) => [invoice.id, invoice]));
+    const yearPrefix = `${selectedYear}-`;
+    payments.forEach((payment) => {
+      if (!(payment.paymentDate || '').startsWith(yearPrefix)) return;
+      const invoice = invoiceById.get(payment.invoiceId);
+      if (!invoice) return;
+      ensureSummary(invoice).paidDuringYear += Number(payment.amount) || 0;
+    });
+
+    return Array.from(summaries.values()).sort(
+      (a, b) => b.invoiced - a.invoiced || b.paidDuringYear - a.paidDuringYear || a.name.localeCompare(b.name),
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ownerInvoices, payments, selectedYear, suppliers]);
 
   const selectedMonthName = MONTH_NAMES.find((m) => m.num === selectedMonth)?.name || '';
 
@@ -796,7 +845,7 @@ function SupFacturesInner() {
                     <div style={{ fontSize: '1.1rem', fontWeight: 800 }}>{annual.total.toLocaleString('fr-FR')} F</div>
                   </div>
                   <div style={{ padding: '10px 14px', borderRadius: '8px', background: 'rgba(16, 185, 129, 0.08)' }}>
-                    <div style={{ fontSize: '0.7rem', fontWeight: 700, color: '#059669', textTransform: 'uppercase' }}>Payé année ({annual.recoveryRate}%)</div>
+                    <div style={{ fontSize: '0.7rem', fontWeight: 700, color: '#059669', textTransform: 'uppercase' }}>Payé pendant l’année</div>
                     <div style={{ fontSize: '1.1rem', fontWeight: 800, color: '#059669' }}>{annual.paid.toLocaleString('fr-FR')} F</div>
                   </div>
                   <div style={{ padding: '10px 14px', borderRadius: '8px', background: 'rgba(245, 158, 11, 0.08)' }}>
@@ -804,7 +853,7 @@ function SupFacturesInner() {
                     <div style={{ fontSize: '1.1rem', fontWeight: 800, color: '#D97706' }}>{annual.rest.toLocaleString('fr-FR')} F</div>
                   </div>
                   <div style={{ padding: '10px 14px', borderRadius: '8px', background: 'rgba(239, 68, 68, 0.08)' }}>
-                    <div style={{ fontSize: '0.7rem', fontWeight: 700, color: '#DC2626', textTransform: 'uppercase' }}>En retard ({annual.lateCount})</div>
+                    <div style={{ fontSize: '0.7rem', fontWeight: 700, color: '#DC2626', textTransform: 'uppercase' }}>En retard toutes périodes ({annual.lateCount})</div>
                     <div style={{ fontSize: '1.1rem', fontWeight: 800, color: '#DC2626' }}>{annual.lateAmount.toLocaleString('fr-FR')} F</div>
                   </div>
                   <div style={{ padding: '10px 14px', borderRadius: '8px', background: 'var(--color-surface-alt)' }}>
@@ -813,25 +862,43 @@ function SupFacturesInner() {
                   </div>
                 </div>
                 <MonthlyBars data={annual.series} legend1="Facturé" legend2="Payé" color1="#EA580C" color2="#10B981" />
-                {annual.topSuppliers.length > 0 && (
-                  <div style={{ marginTop: '16px' }}>
-                    <div style={{ fontSize: '0.8rem', fontWeight: 700, marginBottom: '8px' }}>Top 5 fournisseurs {selectedYear}</div>
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                      {annual.topSuppliers.map((t) => (
-                        <div key={t.name} style={{ display: 'flex', alignItems: 'center', gap: '10px', fontSize: '0.82rem' }}>
-                          <span style={{ flex: '0 0 180px', fontWeight: 600, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{t.name}</span>
-                          <div style={{ flex: 1, height: '10px', borderRadius: '5px', background: 'var(--color-surface-alt)', overflow: 'hidden' }}>
-                            <div style={{ height: '100%', width: `${annual.total > 0 ? Math.round((t.total / annual.total) * 100) : 0}%`, background: '#EA580C', borderRadius: '5px' }} />
-                          </div>
-                          <span style={{ flex: '0 0 auto', fontWeight: 700 }}>{t.total.toLocaleString('fr-FR')} F</span>
-                          <span style={{ flex: '0 0 auto', color: t.rest > 0 ? '#D97706' : '#059669' }}>
-                            ({t.count}, reste {t.rest.toLocaleString('fr-FR')})
-                          </span>
-                        </div>
-                      ))}
-                    </div>
+                <div style={{ marginTop: '18px' }}>
+                  <h4 style={{ margin: '0 0 8px', fontSize: '0.88rem' }}>Bilan par fournisseur — {selectedYear}</h4>
+                  <p style={{ margin: '0 0 10px', color: 'var(--color-text-muted)', fontSize: '0.76rem' }}>
+                    « Payé » correspond aux règlements datés de {selectedYear}. Les échéances incluent toute facture à régler/recouvrer cette année, même reçue avant.
+                  </p>
+                  <div className="table-responsive">
+                    <table className="data-table responsive-table">
+                      <thead>
+                        <tr>
+                          <th>Fournisseur</th>
+                          <th style={{ textAlign: 'right' }}>Factures</th>
+                          <th style={{ textAlign: 'right' }}>Reçu en {selectedYear}</th>
+                          <th style={{ textAlign: 'right' }}>Payé en {selectedYear}</th>
+                          <th style={{ textAlign: 'right' }}>Solde factures {selectedYear}</th>
+                          <th style={{ textAlign: 'right' }}>Échéances {selectedYear}</th>
+                          <th style={{ textAlign: 'right' }}>En retard</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {annualBySupplier.map((supplier) => (
+                          <tr key={supplier.key}>
+                            <td data-label="Fournisseur"><strong>{supplier.name}</strong></td>
+                            <td data-label="Factures" style={{ textAlign: 'right' }}>{supplier.invoiceCount}</td>
+                            <td data-label={`Reçu en ${selectedYear}`} style={{ textAlign: 'right' }}>{supplier.invoiced.toLocaleString('fr-FR')} F</td>
+                            <td data-label={`Payé en ${selectedYear}`} style={{ textAlign: 'right', color: '#059669' }}>{supplier.paidDuringYear.toLocaleString('fr-FR')} F</td>
+                            <td data-label={`Solde factures ${selectedYear}`} style={{ textAlign: 'right', color: supplier.remaining > 0 ? '#D97706' : '#059669' }}>{supplier.remaining.toLocaleString('fr-FR')} F</td>
+                            <td data-label={`Échéances ${selectedYear}`} style={{ textAlign: 'right' }}>{supplier.dueDuringYear.toLocaleString('fr-FR')} F</td>
+                            <td data-label="En retard" style={{ textAlign: 'right', color: supplier.overdue > 0 ? '#DC2626' : 'inherit' }}>{supplier.overdue.toLocaleString('fr-FR')} F</td>
+                          </tr>
+                        ))}
+                        {annualBySupplier.length === 0 && (
+                          <tr><td colSpan={7} style={{ textAlign: 'center', color: 'var(--color-text-muted)', padding: '18px' }}>Aucune facture fournisseur pour {selectedYear}.</td></tr>
+                        )}
+                      </tbody>
+                    </table>
                   </div>
-                )}
+                </div>
               </div>
             )}
           </div>

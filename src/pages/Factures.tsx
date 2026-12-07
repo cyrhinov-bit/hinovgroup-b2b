@@ -32,6 +32,7 @@ import { useAuth } from '../context/AuthContext';
 import { useConfirm } from '../components/ConfirmModal';
 import { MonthlyBars } from '../components/MonthlyBars';
 import { CrmUserFilter, CRM_UNASSIGNED_USER } from '../components/crm/CrmUserFilter';
+import { Modal } from '../components/ui/Modal';
 import type { Invoice, InvoiceStatus } from '../types/crmModules';
 import toast from 'react-hot-toast';
 
@@ -49,6 +50,17 @@ const MONTH_NAMES = [
   { num: 11, name: 'Novembre', short: 'Nov' },
   { num: 12, name: 'Décembre', short: 'Déc' },
 ];
+
+interface AnnualClientSummary {
+  key: string;
+  name: string;
+  invoiceCount: number;
+  invoiced: number;
+  paidDuringYear: number;
+  remaining: number;
+  dueDuringYear: number;
+  overdue: number;
+}
 
 export function Factures() {
   const navigate = useNavigate();
@@ -89,6 +101,8 @@ export function Factures() {
   // Période de suivi (Année & Mois)
   const [selectedYear, setSelectedYear] = useState<number>(2026);
   const [selectedMonth, setSelectedMonth] = useState<number>(9); // Défaut Septembre
+  const [selectedBalanceClientId, setSelectedBalanceClientId] = useState('');
+  const [isClientBalanceModalOpen, setIsClientBalanceModalOpen] = useState(false);
 
   // Filtres & Recherche
   const [searchTerm, setSearchTerm] = useState('');
@@ -850,9 +864,16 @@ export function Factures() {
 
   // Totaux annuels globaux (exercice sélectionné, tous mois confondus)
   const annualTotals = useMemo(() => {
-    const yearList = ownerInvoices.filter(inv => getInvoicePeriod(inv).y === selectedYear);
+    const activeInvoices = ownerInvoices.filter(inv => inv.status !== 'ANNULÉE' && inv.status !== 'BROUILLON');
+    const yearList = activeInvoices.filter(inv => getInvoicePeriod(inv).y === selectedYear);
+    const invoiceById = new Map(activeInvoices.map((invoice) => [invoice.id, invoice]));
+    const yearPrefix = `${selectedYear}-`;
+    const paymentsInYear = invoicePayments.filter((payment) => {
+      const invoiceId = payment.invoiceId || payment.invoice_id;
+      const paymentDate = payment.paymentDate || payment.payment_date || '';
+      return !!invoiceId && paymentDate.startsWith(yearPrefix) && invoiceById.has(invoiceId);
+    });
     let totalToPay = 0;
-    let totalPaid = 0;
     let totalRemaining = 0;
     let totalGrossMargin = 0;
     let totalCommission = 0;
@@ -867,7 +888,6 @@ export function Factures() {
       const paid = inv.amountPaid || 0;
       const remaining = inv.remainingAmount !== undefined ? inv.remainingAmount : Math.max(0, toPay - paid);
       totalToPay += toPay;
-      totalPaid += paid;
       totalRemaining += remaining;
       totalGrossMargin += grossMargin;
       totalCommission += commission;
@@ -876,12 +896,16 @@ export function Factures() {
 
     const series = MONTH_NAMES.map(m => {
       const inMonth = yearList.filter(inv => getInvoicePeriod(inv).m === m.num);
+      const monthPrefix = `${selectedYear}-${String(m.num).padStart(2, '0')}`;
       return {
         label: m.short,
         v1: inMonth.reduce((s, inv) => s + (inv.totalAmount || 0), 0),
-        v2: inMonth.reduce((s, inv) => s + (inv.amountPaid || 0), 0),
+        v2: paymentsInYear
+          .filter((payment) => (payment.paymentDate || payment.payment_date || '').startsWith(monthPrefix))
+          .reduce((sum, payment) => sum + (Number(payment.amount) || 0), 0),
       };
     });
+    const totalPaid = paymentsInYear.reduce((sum, payment) => sum + (Number(payment.amount) || 0), 0);
 
     return {
       count: yearList.length,
@@ -893,11 +917,155 @@ export function Factures() {
       totalHinovMargin,
       avg: yearList.length > 0 ? totalToPay / yearList.length : 0,
       marginRate: totalToPay > 0 ? ((totalGrossMargin / totalToPay) * 100).toFixed(1) : '0',
-      recoveryRate: totalToPay > 0 ? ((totalPaid / totalToPay) * 100).toFixed(1) : '0',
       series,
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ownerInvoices, selectedYear]);
+  }, [ownerInvoices, invoicePayments, selectedYear]);
+
+  const annualByClient = useMemo(() => {
+    const summaries = new Map<string, AnnualClientSummary>();
+    const ensureSummary = (invoice: Invoice) => {
+      const client = clients.find((candidate) => candidate.id === invoice.clientId);
+      const name = invoice.clientName || client?.company || client?.name || invoice.notes?.split(' - ')[0] || 'Client divers';
+      const key = invoice.clientId || `name:${name.trim().toLocaleLowerCase()}`;
+      let summary = summaries.get(key);
+      if (!summary) {
+        summary = { key, name, invoiceCount: 0, invoiced: 0, paidDuringYear: 0, remaining: 0, dueDuringYear: 0, overdue: 0 };
+        summaries.set(key, summary);
+      }
+      return summary;
+    };
+    const activeInvoices = ownerInvoices.filter((invoice) => invoice.status !== 'ANNULÉE' && invoice.status !== 'BROUILLON');
+    const yearlyInvoices = activeInvoices.filter((invoice) => getInvoicePeriod(invoice).y === selectedYear);
+
+    yearlyInvoices.forEach((invoice) => {
+      const summary = ensureSummary(invoice);
+      const amount = Number(invoice.totalAmount) || 0;
+      const remaining = Math.max(0, Number(invoice.remainingAmount ?? (amount - (Number(invoice.amountPaid) || 0))) || 0);
+      summary.invoiceCount += 1;
+      summary.invoiced += amount;
+      summary.remaining += remaining;
+    });
+
+    const today = new Date().toISOString().slice(0, 10);
+    activeInvoices.forEach((invoice) => {
+      const amount = Number(invoice.totalAmount) || 0;
+      const remaining = Math.max(0, Number(invoice.remainingAmount ?? (amount - (Number(invoice.amountPaid) || 0))) || 0);
+      if (remaining <= 0 || !invoice.dueDate) return;
+      const summary = ensureSummary(invoice);
+      if (invoice.dueDate.startsWith(`${selectedYear}-`)) summary.dueDuringYear += remaining;
+      if (invoice.dueDate < today) summary.overdue += remaining;
+    });
+
+    const invoiceById = new Map(activeInvoices.map((invoice) => [invoice.id, invoice]));
+    const yearPrefix = `${selectedYear}-`;
+    invoicePayments.forEach((payment) => {
+      const invoiceId = payment.invoiceId || payment.invoice_id;
+      const paymentDate = payment.paymentDate || payment.payment_date || '';
+      if (!invoiceId || !paymentDate.startsWith(yearPrefix)) return;
+      const invoice = invoiceById.get(invoiceId);
+      if (!invoice) return;
+      ensureSummary(invoice).paidDuringYear += Number(payment.amount) || 0;
+    });
+
+    return Array.from(summaries.values()).sort(
+      (a, b) => b.invoiced - a.invoiced || b.paidDuringYear - a.paidDuringYear || a.name.localeCompare(b.name),
+    );
+  }, [ownerInvoices, invoicePayments, selectedYear, clients]);
+
+  const clientBalances = useMemo(() => {
+    const balances = new Map<string, { key: string; name: string; totalInvoiced: number; totalPaid: number; totalUnpaid: number; invoiceCount: number }>();
+    const paymentsByInvoice = new Map<string, number>();
+    invoicePayments.forEach((payment) => {
+      const invoiceId = payment.invoiceId || payment.invoice_id;
+      if (!invoiceId) return;
+      paymentsByInvoice.set(invoiceId, (paymentsByInvoice.get(invoiceId) || 0) + (Number(payment.amount) || 0));
+    });
+    ownerInvoices
+      .filter((invoice) => invoice.status !== 'ANNULÉE' && invoice.status !== 'BROUILLON')
+      .forEach((invoice) => {
+        const client = clients.find((candidate) => candidate.id === invoice.clientId);
+        const name = invoice.clientName || client?.company || client?.name || invoice.notes?.split(' - ')[0] || 'Client divers';
+        const key = invoice.clientId || `name:${name.trim().toLocaleLowerCase()}`;
+        const balance = balances.get(key) || { key, name, totalInvoiced: 0, totalPaid: 0, totalUnpaid: 0, invoiceCount: 0 };
+        const amount = Number(invoice.totalAmount) || 0;
+        const paidFromRecords = Math.max(Number(invoice.amountPaid) || 0, paymentsByInvoice.get(invoice.id) || 0);
+        const remaining = Math.max(0, Number(invoice.remainingAmount ?? (amount - paidFromRecords)) || 0);
+        balance.totalInvoiced += amount;
+        balance.totalPaid += Math.max(paidFromRecords, amount - remaining);
+        balance.totalUnpaid += remaining;
+        balance.invoiceCount += 1;
+        balances.set(key, balance);
+      });
+    return Array.from(balances.values()).sort((a, b) => a.name.localeCompare(b.name));
+  }, [ownerInvoices, invoicePayments, clients]);
+
+  const selectedClientBalance = clientBalances.find((client) => client.key === selectedBalanceClientId);
+  const clientBalanceSelector = (
+    <div className="card" style={{ marginBottom: '20px', padding: '16px 20px' }}>
+      <h3 style={{ margin: '0 0 6px', fontSize: '1.15rem', fontWeight: 800 }}>Bilan financier global par client — toutes années</h3>
+      <p style={{ margin: '0 0 12px', color: 'var(--color-text-muted)', fontSize: '0.78rem' }}>
+        Ce bilan cumule toutes les factures actives du client, sans dépendre de l’année sélectionnée dans le suivi ci-dessous.
+      </p>
+      <div style={{ display: 'flex', alignItems: 'end', gap: '12px', flexWrap: 'wrap' }}>
+        <div style={{ flex: '1 1 260px' }}>
+          <label htmlFor="client-unpaid-balance-select" style={{ display: 'block', fontSize: '0.76rem', fontWeight: 700, marginBottom: '5px' }}>
+            Client
+          </label>
+          <select
+            id="client-unpaid-balance-select"
+            className="table-input"
+            style={{ width: '100%' }}
+            value={selectedBalanceClientId}
+            onChange={(event) => {
+              setSelectedBalanceClientId(event.target.value);
+              setIsClientBalanceModalOpen(!!event.target.value);
+            }}
+          >
+            <option value="">Sélectionner un client</option>
+            {clientBalances.map((client) => (
+              <option key={client.key} value={client.key}>{client.name}</option>
+            ))}
+          </select>
+        </div>
+        <button
+          type="button"
+          className="btn btn-primary"
+          disabled={!selectedClientBalance}
+          onClick={() => setIsClientBalanceModalOpen(true)}
+        >
+          Afficher le bilan global
+        </button>
+      </div>
+      {selectedClientBalance && (
+        <Modal
+          open={isClientBalanceModalOpen}
+          onClose={() => setIsClientBalanceModalOpen(false)}
+          title={`Bilan financier global — ${selectedClientBalance.name}`}
+          width={620}
+          footer={<button type="button" className="btn btn-primary" onClick={() => setIsClientBalanceModalOpen(false)}>Fermer</button>}
+        >
+          <p style={{ margin: '0 0 16px', color: 'var(--color-text-muted)', fontSize: '0.82rem' }}>
+            Toutes les périodes confondues ({selectedClientBalance.invoiceCount} facture(s) active(s)).
+          </p>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '12px' }}>
+            <div className="card" style={{ padding: '14px', borderLeft: '4px solid var(--color-primary)' }}>
+              <div style={{ fontSize: '0.72rem', fontWeight: 700, color: 'var(--color-text-muted)', textTransform: 'uppercase' }}>Total facturé</div>
+              <div style={{ fontSize: '1.1rem', fontWeight: 800 }}>{selectedClientBalance.totalInvoiced.toLocaleString('fr-FR')} FCFA</div>
+            </div>
+            <div className="card" style={{ padding: '14px', borderLeft: '4px solid #0D9488' }}>
+              <div style={{ fontSize: '0.72rem', fontWeight: 700, color: '#0D9488', textTransform: 'uppercase' }}>Total payé</div>
+              <div style={{ fontSize: '1.1rem', fontWeight: 800, color: '#0D9488' }}>{selectedClientBalance.totalPaid.toLocaleString('fr-FR')} FCFA</div>
+            </div>
+            <div className="card" style={{ padding: '14px', borderLeft: '4px solid #E11D48' }}>
+              <div style={{ fontSize: '0.72rem', fontWeight: 700, color: '#E11D48', textTransform: 'uppercase' }}>Total dû / impayé</div>
+              <div style={{ fontSize: '1.1rem', fontWeight: 800, color: '#E11D48' }}>{selectedClientBalance.totalUnpaid.toLocaleString('fr-FR')} FCFA</div>
+            </div>
+          </div>
+        </Modal>
+      )}
+    </div>
+  );
 
   // Permission Check
   if (!isDirector && currentUser?.crmFacturationEnabled === false) {
@@ -1162,6 +1330,8 @@ export function Factures() {
         </div>
       </div>
 
+      {clientBalanceSelector}
+
       {/* ─── VUE ANNUELLE GLOBALE ─────────────────────────────── */}
       <div className="card" style={{ padding: '16px 20px', marginBottom: '20px' }}>
         <div
@@ -1180,7 +1350,7 @@ export function Factures() {
                 <div style={{ fontSize: '1.1rem', fontWeight: 800 }}>{annualTotals.totalToPay.toLocaleString('fr-FR')} F</div>
               </div>
               <div style={{ padding: '10px 14px', borderRadius: '8px', background: 'rgba(13, 148, 136, 0.08)' }}>
-                <div style={{ fontSize: '0.7rem', fontWeight: 700, color: '#0D9488', textTransform: 'uppercase' }}>Encaissé ({annualTotals.recoveryRate}%)</div>
+                <div style={{ fontSize: '0.7rem', fontWeight: 700, color: '#0D9488', textTransform: 'uppercase' }}>Encaissé pendant l’année</div>
                 <div style={{ fontSize: '1.1rem', fontWeight: 800, color: '#0D9488' }}>{annualTotals.totalPaid.toLocaleString('fr-FR')} F</div>
               </div>
               <div style={{ padding: '10px 14px', borderRadius: '8px', background: 'rgba(225, 29, 72, 0.06)' }}>
@@ -1205,6 +1375,46 @@ export function Factures() {
               </div>
             </div>
             <MonthlyBars data={annualTotals.series} legend1="Facturé" legend2="Encaissé" color1="#0284C7" color2="#0D9488" />
+            <div style={{ marginTop: '18px' }}>
+              <h4 style={{ margin: '0 0 8px', fontSize: '0.88rem' }}>Bilan par client — {selectedYear}</h4>
+              <p style={{ margin: '0 0 10px', color: 'var(--color-text-muted)', fontSize: '0.76rem' }}>
+                « Encaissé » correspond aux règlements datés de {selectedYear}. Les échéances incluent toute facture à régler/recouvrer cette année, même émise avant.
+              </p>
+              <div className="table-responsive">
+                <table className="data-table responsive-table">
+                  <thead>
+                    <tr>
+                      <th>Client</th>
+                      <th style={{ textAlign: 'right' }}>Factures</th>
+                      <th style={{ textAlign: 'right' }}>Facturé exercice {selectedYear}</th>
+                      <th style={{ textAlign: 'right' }}>Encaissé en {selectedYear}</th>
+                      <th style={{ textAlign: 'right' }}>Solde factures {selectedYear}</th>
+                      <th style={{ textAlign: 'right' }}>Échéances {selectedYear}</th>
+                      <th style={{ textAlign: 'right' }}>En retard</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {annualByClient.map((client) => (
+                      <tr key={client.key}>
+                        <td data-label="Client"><strong>{client.name}</strong></td>
+                        <td data-label="Factures" style={{ textAlign: 'right' }}>{client.invoiceCount}</td>
+                        <td data-label={`Facturé exercice ${selectedYear}`} style={{ textAlign: 'right' }}>{client.invoiced.toLocaleString('fr-FR')} F</td>
+                        <td data-label={`Encaissé en ${selectedYear}`} style={{ textAlign: 'right', color: '#0D9488' }}>{client.paidDuringYear.toLocaleString('fr-FR')} F</td>
+                        <td data-label={`Solde factures ${selectedYear}`} style={{ textAlign: 'right', color: client.remaining > 0 ? '#E11D48' : '#059669' }}>{client.remaining.toLocaleString('fr-FR')} F</td>
+                        <td data-label={`Échéances ${selectedYear}`} style={{ textAlign: 'right' }}>{client.dueDuringYear.toLocaleString('fr-FR')} F</td>
+                        <td data-label="En retard" style={{ textAlign: 'right', color: client.overdue > 0 ? '#DC2626' : 'inherit' }}>{client.overdue.toLocaleString('fr-FR')} F</td>
+                      </tr>
+                    ))}
+                    {annualByClient.length === 0 && (
+                      <tr><td colSpan={7} style={{ textAlign: 'center', color: 'var(--color-text-muted)', padding: '18px' }}>Aucune facture client pour {selectedYear}.</td></tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+              <p style={{ margin: '8px 0 0', color: 'var(--color-text-muted)', fontSize: '0.72rem' }}>
+                Les règlements sans date d’encaissement ne peuvent pas être ventilés par année.
+              </p>
+            </div>
           </div>
         )}
       </div>
