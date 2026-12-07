@@ -6,7 +6,7 @@ import {
 import { useAuth } from '../../context/AuthContext';
 import { useAppContext } from '../../context/AppContext';
 import { CRM_MODULE_ACCESS, isCrmModuleAvailable } from '../../config/crmModuleAccess';
-import { getSavedCrmMenuOrder, saveCrmMenuOrder, resetCrmMenuOrder } from '../../utils/crmMenuOrder';
+import { getSavedCrmMenuOrder, loadCrmMenuOrder, saveCrmMenuOrder, resetCrmMenuOrder } from '../../utils/crmMenuOrder';
 import toast from 'react-hot-toast';
 
 export interface CrmMenuItemMeta {
@@ -94,28 +94,51 @@ export function CrmMenuOrganizer() {
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState<boolean>(false);
 
-  // Initialisation à partir du localStorage
+  // Initialisation depuis le cache local, puis synchronisation avec Supabase.
   useEffect(() => {
     if (!currentUser?.id || accessibleItems.length === 0) return;
-    const savedPaths = getSavedCrmMenuOrder(currentUser.id);
-    if (!savedPaths || savedPaths.length === 0) {
-      setItems(accessibleItems);
+    let active = true;
+
+    const applyOrder = (savedPaths: string[] | null) => {
+      if (!savedPaths?.length) {
+        setItems(accessibleItems);
+        setHasUnsavedChanges(false);
+        return;
+      }
+
+      const orderMap = new Map<string, number>();
+      savedPaths.forEach((path, idx) => orderMap.set(path, idx));
+      const sorted = [...accessibleItems].sort((a, b) => {
+        const idxA = orderMap.has(a.path) ? orderMap.get(a.path)! : 999;
+        const idxB = orderMap.has(b.path) ? orderMap.get(b.path)! : 999;
+        return idxA - idxB;
+      });
+
+      setItems(sorted);
       setHasUnsavedChanges(false);
-      return;
-    }
+    };
 
-    const orderMap = new Map<string, number>();
-    savedPaths.forEach((path, idx) => orderMap.set(path, idx));
-
-    const sorted = [...accessibleItems].sort((a, b) => {
-      const idxA = orderMap.has(a.path) ? orderMap.get(a.path)! : 999;
-      const idxB = orderMap.has(b.path) ? orderMap.get(b.path)! : 999;
-      return idxA - idxB;
+    applyOrder(getSavedCrmMenuOrder(currentUser.id));
+    void loadCrmMenuOrder(currentUser.id).then((savedPaths) => {
+      if (active) applyOrder(savedPaths);
+    }).catch((error: unknown) => {
+      console.error('Erreur lors du chargement de l’ordre du menu CRM :', error);
     });
 
-    setItems(sorted);
-    setHasUnsavedChanges(false);
+    return () => {
+      active = false;
+    };
   }, [currentUser?.id, accessibleItems]);
+
+  const persistOrder = (updatedItems: CrmMenuItemMeta[], successMessage: string, duration: number) => {
+    if (!currentUser?.id) return;
+    void saveCrmMenuOrder(currentUser.id, updatedItems.map(item => item.path)).then(() => {
+      toast.success(successMessage, { duration });
+    }).catch((error: unknown) => {
+      console.error('Erreur lors de la synchronisation de l’ordre du menu CRM :', error);
+      toast.error('Ordre appliqué localement, mais non synchronisé avec votre compte.');
+    });
+  };
 
   // Déplacement via glisser-déposer
   const handleDragStart = (e: React.DragEvent, index: number) => {
@@ -149,11 +172,7 @@ export function CrmMenuOrganizer() {
     setDragOverIndex(null);
     setHasUnsavedChanges(true);
 
-    // Sauvegarde automatique et application immédiate
-    if (currentUser?.id) {
-      saveCrmMenuOrder(currentUser.id, updated.map(i => i.path));
-      toast.success(`Onglet "${movedItem.label}" replacé en position #${targetIndex + 1}`, { duration: 1500 });
-    }
+    persistOrder(updated, `Onglet "${movedItem.label}" replacé en position #${targetIndex + 1}`, 1500);
   };
 
   const handleDragEnd = () => {
@@ -173,19 +192,20 @@ export function CrmMenuOrganizer() {
     setItems(updated);
     setHasUnsavedChanges(true);
 
-    if (currentUser?.id) {
-      saveCrmMenuOrder(currentUser.id, updated.map(i => i.path));
-      toast.success(`Position mise à jour : #${targetIndex + 1}`, { duration: 1200 });
-    }
+    persistOrder(updated, `Position mise à jour : #${targetIndex + 1}`, 1200);
   };
 
   // Réinitialiser aux valeurs par défaut
   const handleReset = () => {
     if (!currentUser?.id) return;
-    resetCrmMenuOrder(currentUser.id);
-    setItems(accessibleItems);
-    setHasUnsavedChanges(false);
-    toast.success('Ordre par défaut du menu restauré avec succès.');
+    void resetCrmMenuOrder(currentUser.id).then(() => {
+      setItems(accessibleItems);
+      setHasUnsavedChanges(false);
+      toast.success('Ordre par défaut du menu restauré avec succès.');
+    }).catch((error: unknown) => {
+      console.error('Erreur lors de la réinitialisation de l’ordre du menu CRM :', error);
+      toast.error('Impossible de réinitialiser l’ordre du menu sur votre compte.');
+    });
   };
 
   if (!isModuleAllowed) {

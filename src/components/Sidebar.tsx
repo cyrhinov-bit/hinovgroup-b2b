@@ -14,7 +14,8 @@ import { InstallButton } from './InstallButton';
 import './Sidebar.css';
 import type { User } from '../context/AppContext';
 import { CRM_MODULE_ACCESS } from '../config/crmModuleAccess';
-import { getSavedCrmMenuOrder, CRM_MENU_ORDER_EVENT } from '../utils/crmMenuOrder';
+import { getSavedCrmMenuOrder, loadCrmMenuOrder, CRM_MENU_ORDER_EVENT } from '../utils/crmMenuOrder';
+import toast from 'react-hot-toast';
 
 interface NavItemConfig {
   label: string;
@@ -36,16 +37,33 @@ export function Sidebar({ mobileOpen, setMobileOpen }: { mobileOpen?: boolean; s
   const [syncErrorsCount, setSyncErrorsCount] = useState<number>(0);
   const [customMenuOrder, setCustomMenuOrder] = useState<string[] | null>(() => getSavedCrmMenuOrder(currentUser?.id));
 
-  // Écouter les modifications de l'ordre du menu
+  // Charger l'ordre sauvegardé et écouter ses modifications.
   useEffect(() => {
-    setCustomMenuOrder(getSavedCrmMenuOrder(currentUser?.id));
-    const handleOrderChange = (e: any) => {
-      if (e.detail?.userId === currentUser?.id) {
-        setCustomMenuOrder(e.detail?.paths || null);
+    const userId = currentUser?.id;
+    let active = true;
+    setCustomMenuOrder(getSavedCrmMenuOrder(userId));
+
+    const handleOrderChange = (event: Event) => {
+      const detail = (event as CustomEvent<{ userId?: string; paths?: string[] | null }>).detail;
+      if (detail?.userId === userId) {
+        setCustomMenuOrder(detail.paths ?? null);
       }
     };
     window.addEventListener(CRM_MENU_ORDER_EVENT, handleOrderChange);
+
+    if (userId) {
+      void loadCrmMenuOrder(userId).then((paths) => {
+        if (active) setCustomMenuOrder(paths);
+      }).catch((error: unknown) => {
+        console.error('Erreur lors du chargement de l’ordre du menu CRM :', error);
+        if (active) {
+          toast.error('L’ordre du menu n’a pas pu être chargé depuis votre compte. Vérifiez votre connexion.');
+        }
+      });
+    }
+
     return () => {
+      active = false;
       window.removeEventListener(CRM_MENU_ORDER_EVENT, handleOrderChange);
     };
   }, [currentUser?.id]);
