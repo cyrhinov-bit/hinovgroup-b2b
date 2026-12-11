@@ -176,6 +176,9 @@ export interface User {
   crmReportsEnabled?: boolean;
   crmTeamReportsEnabled?: boolean;
   crmMenuOrderEnabled?: boolean;
+  crmProspectsEnabled?: boolean;
+  crmCallCenterEnabled?: boolean;
+  crmAppointmentsEnabled?: boolean;
 }
 export interface Client { id: string; name: string; email: string; phone: string; contact: string; company: string; address: string; status?: string; commercialId?: string; serviceId?: string; createdAt?: string; }
 export interface Service { id: string; name: string; description: string; members?: number; managerId?: string; commissionRate?: number; }
@@ -334,9 +337,10 @@ export interface Commission {
   status: 'En attente' | 'Validée' | 'Payée' | 'Annulée';
   createdAt: string;
 }
-export interface Prospect { id: string; prospectNumber: string; commercialId: string; serviceId?: string; categoryId?: string; type: 'Entreprise' | 'Particulier'; name: string; company?: string; phone?: string; email?: string; address?: string; city?: string; source?: string; interestLevel: 'Faible' | 'Moyen' | 'Élevé' | 'Très élevé'; budget: number; need?: string; comments?: string; status: 'Nouveau' | 'Premier contact' | 'Besoin identifié' | 'Rendez-vous' | 'Offre en préparation' | 'Négociation' | 'À convertir' | 'Converti' | 'Perdu'; responsibleId?: string; createdAt: string; updatedAt: string; }
-export interface ProspectActivity { id: string; prospectId: string; type: 'Appel' | 'Email' | 'Visite' | 'Réunion' | 'Démonstration' | 'Compte rendu' | 'Autre'; description?: string; date: string; createdBy?: string; }
-export interface ProspectFollowUp { id: string; prospectId: string; date: string; time?: string; priority: 'Basse' | 'Moyenne' | 'Haute' | 'Urgente'; observation?: string; status: 'En attente' | 'Terminée' | 'Annulée'; }
+export interface Prospect { id: string; prospectNumber: string; commercialId: string; serviceId?: string; categoryId?: string; type: 'Entreprise' | 'Particulier'; name: string; company?: string; phone?: string; email?: string; address?: string; city?: string; source?: string; interestLevel: 'Faible' | 'Moyen' | 'Élevé' | 'Très élevé'; budget: number; need?: string; comments?: string; status: 'Nouveau' | 'Premier contact' | 'Besoin identifié' | 'Rendez-vous' | 'Offre en préparation' | 'Négociation' | 'À convertir' | 'Converti' | 'Perdu'; responsibleId?: string; callCenterAssigneeId?: string; convertedClientId?: string; createdAt: string; updatedAt: string; }
+export interface ProspectActivity { id: string; prospectId: string; type: 'Appel' | 'Email' | 'Visite' | 'Réunion' | 'Démonstration' | 'Compte rendu' | 'Autre'; description?: string; date: string; createdBy?: string; outcome?: string; durationSeconds?: number; }
+export interface ProspectFollowUp { id: string; prospectId: string; date: string; time?: string; priority: 'Basse' | 'Moyenne' | 'Haute' | 'Urgente'; observation?: string; status: 'En attente' | 'Terminée' | 'Annulée'; type?: 'Appel' | 'Relance'; assignedTo?: string; }
+export interface ProspectAppointment { id: string; prospectId: string; scheduledAt: string; durationMinutes: number; assignedTo: string; createdBy: string; status: 'Planifié' | 'Effectué' | 'Annulé' | 'Non honoré'; resultNotes?: string; createdAt: string; updatedAt: string; }
 export interface AppSettings { companyName: string; companyLogo: string; companyAddress: string; companySiret: string; companyTva: string; defaultTerms: string; headerLogoBase64?: string; companyStampBase64?: string; defaultValidity?: number; siteUrl?: string; commissionRate?: number; companyCapital?: string; companyPhone?: string; companyEmail?: string; bankIban?: string; }
 
 export interface ActivityReport { id: string; authorId: string; role: User['role']; type: 'Activité' | 'Prospection'; date: string; realisations: string; difficultes: string; remarques: string; createdAt?: string; updatedAt?: string; }
@@ -478,7 +482,7 @@ export interface PosWorkspace { active: boolean; }
 interface AppState {
   users: User[]; clients: Client[]; quotes: Quote[]; sales: Sale[]; facturePaiements: FacturePaiement[]; couts: Cout[]; commissions: Commission[]; installments: Installment[];
   scoringRules: ScoringRule[]; objectifs: Objectif[]; classements: Classement[]; primes: Prime[]; primeAuditLogs: PrimeAuditLog[];
-  prospects: Prospect[]; prospectActivities: ProspectActivity[]; prospectFollowUps: ProspectFollowUp[]; categories: Category[]; settings: AppSettings; services: Service[]; prestations: Prestation[]; loading: boolean; activityReports: ActivityReport[]; weeklyReports: WeeklyReport[]; crmDocuments: CrmDocument[]; crmFolders: CrmFolder[]; v2DailyReports: V2DailyReport[]; v2WeeklyReports: V2WeeklyReport[]; notifications: AppNotification[];
+  prospects: Prospect[]; prospectActivities: ProspectActivity[]; prospectFollowUps: ProspectFollowUp[]; crmAppointments: ProspectAppointment[]; categories: Category[]; settings: AppSettings; services: Service[]; prestations: Prestation[]; loading: boolean; activityReports: ActivityReport[]; weeklyReports: WeeklyReport[]; crmDocuments: CrmDocument[]; crmFolders: CrmFolder[]; v2DailyReports: V2DailyReport[]; v2WeeklyReports: V2WeeklyReport[]; notifications: AppNotification[];
   // POS
   posCategories: PosCategory[]; posBrands: PosBrand[]; posSuppliers: PosSupplier[]; posProducts: PosProduct[];
   posStockEntries: PosStockEntry[]; posInventories: PosInventory[]; posCashSessions: PosCashSession[];
@@ -526,6 +530,8 @@ interface AppState {
   addProspectFollowUp: (followUp: ProspectFollowUp) => Promise<void>;
   updateProspectFollowUp: (id: string, data: Partial<ProspectFollowUp>) => Promise<void>;
   deleteProspectFollowUp: (id: string) => Promise<void>;
+  addCrmAppointment: (appointment: ProspectAppointment) => Promise<void>;
+  updateCrmAppointment: (id: string, data: Partial<ProspectAppointment>) => Promise<void>;
   upsertActivityReport: (report: ActivityReport) => Promise<void>;
   deleteActivityReport: (id: string) => Promise<void>;
   saveWeeklyReport: (report: WeeklyReport) => Promise<void>;
@@ -720,6 +726,12 @@ const AppContext = createContext<AppState | undefined>(undefined);
 
 export function AppProvider({ children }: { children: ReactNode }) {
   const { currentUser, updateCurrentUser } = useAuth();
+  const canAccessProspects = ['Commercial', 'Responsable'].includes(currentUser?.role || '')
+    && (
+      currentUser?.crmProspectsEnabled === true
+      || currentUser?.crmCallCenterEnabled === true
+      || currentUser?.crmAppointmentsEnabled === true
+    );
   const [users, setUsers] = useState<User[]>([]);
   const [clients, setClients] = useState<Client[]>([]);
   // Module Affaires retiré : ni état, ni cache, ni fetch, ni CRUD.
@@ -737,6 +749,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [prospects, setProspects] = useState<Prospect[]>([]);
   const [prospectActivities, setProspectActivities] = useState<ProspectActivity[]>([]);
   const [prospectFollowUps, setProspectFollowUps] = useState<ProspectFollowUp[]>([]);
+  const [crmAppointments, setCrmAppointments] = useState<ProspectAppointment[]>([]);
   const [activityReports, setActivityReports] = useState<ActivityReport[]>([]);
   const [weeklyReports, setWeeklyReports] = useState<WeeklyReport[]>([]);
   const [v2DailyReports, setV2DailyReports] = useState<V2DailyReport[]>([]);
@@ -809,7 +822,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         cachedUsers, cachedClients, cachedFacturePaiements, cachedCouts,
         cachedScoringRules, cachedObjectifs, cachedClassements, cachedPrimes, cachedPrimeAuditLogs,
         cachedQuotes, cachedSales, cachedCommissions, cachedInstallments, cachedProspects,
-        cachedProspectActivities, cachedProspectFollowUps, cachedActivityReports, cachedWeeklyReports,
+        cachedProspectActivities, cachedProspectFollowUps, cachedCrmAppointments, cachedActivityReports, cachedWeeklyReports,
         cachedV2DailyReports, cachedV2WeeklyReports, cachedCrmDocuments, cachedCrmFolders,
         cachedNotifications, cachedCategories, cachedServices, cachedPrestations, cachedSettings,
         cachedPosCategories, cachedPosBrands, cachedPosSuppliers, cachedPosProducts,
@@ -833,9 +846,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
         safeGet<Sale[]>(db.sales),
         safeGet<Commission[]>(db.commissions),
         safeGet<Installment[]>(db.installments),
-        safeGet<Prospect[]>(db.prospects),
-        safeGet<ProspectActivity[]>(db.prospectActivities),
-        safeGet<ProspectFollowUp[]>(db.prospectFollowUps),
+        canAccessProspects ? safeGet<Prospect[]>(db.prospects) : Promise.resolve(null),
+        canAccessProspects ? safeGet<ProspectActivity[]>(db.prospectActivities) : Promise.resolve(null),
+        canAccessProspects ? safeGet<ProspectFollowUp[]>(db.prospectFollowUps) : Promise.resolve(null),
+        canAccessProspects ? safeGet<ProspectAppointment[]>(db.crmAppointments) : Promise.resolve(null),
         safeGet<ActivityReport[]>(db.activityReports),
         safeGet<WeeklyReport[]>(db.weeklyReports),
         safeGet<V2DailyReport[]>(db.v2DailyReports),
@@ -875,6 +889,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
         safeGet<InvoicePayment[]>(db.invoicePayments),
       ]);
 
+      const cachedAccessibleProspects = (cachedProspects || []).filter(prospect => {
+        if (currentUser?.role === 'Responsable') return true;
+        if (currentUser?.role === 'Commercial') {
+          return prospect.commercialId === currentUser.id
+            || prospect.responsibleId === currentUser.id
+            || (currentUser.crmCallCenterEnabled === true && prospect.callCenterAssigneeId === currentUser.id);
+        }
+        return false;
+      });
+      let accessibleProspectIds = new Set(cachedAccessibleProspects.map(prospect => prospect.id));
       if (cachedUsers) setUsers(dedupeUsers(cachedUsers));
       if (cachedClients) setClients(cachedClients);
       if (cachedFacturePaiements) setFacturePaiements(cachedFacturePaiements);
@@ -890,9 +914,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (cachedSales) setSales(cachedSales);
       if (cachedCommissions) setCommissions(cachedCommissions);
       if (cachedInstallments) setInstallments(cachedInstallments);
-      if (cachedProspects) setProspects(cachedProspects);
-      if (cachedProspectActivities) setProspectActivities(cachedProspectActivities);
-      if (cachedProspectFollowUps) setProspectFollowUps(cachedProspectFollowUps);
+      if (canAccessProspects && cachedProspects) setProspects(cachedAccessibleProspects);
+      if (canAccessProspects && cachedProspectActivities) {
+        setProspectActivities(cachedProspectActivities.filter(activity => accessibleProspectIds.has(activity.prospectId)));
+      }
+      if (canAccessProspects && cachedProspectFollowUps) {
+        setProspectFollowUps(cachedProspectFollowUps.filter(followUp => accessibleProspectIds.has(followUp.prospectId)));
+      }
+      if (canAccessProspects && cachedCrmAppointments) {
+        setCrmAppointments(cachedCrmAppointments.filter(appointment => accessibleProspectIds.has(appointment.prospectId)));
+      }
       if (cachedActivityReports) setActivityReports(cachedActivityReports);
       if (cachedWeeklyReports) setWeeklyReports(cachedWeeklyReports);
       if (cachedV2DailyReports) setV2DailyReports(cachedV2DailyReports);
@@ -1073,9 +1104,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
           () => currentUser ? safeFetchAll('classements') : Promise.resolve(null),
           () => currentUser ? safeFetchAll('primes') : Promise.resolve(null),
           () => currentUser ? safeFetchAll('prime_audit_logs') : Promise.resolve(null),
-          () => currentUser ? safeFetchAll('prospects') : Promise.resolve(null),
-          () => currentUser ? safeFetchAll('prospect_activities') : Promise.resolve(null),
-          () => currentUser ? safeFetchAll('prospect_follow_ups') : Promise.resolve(null),
+          () => canAccessProspects ? safeFetchAll('prospects') : Promise.resolve(null),
+          () => canAccessProspects ? safeFetchAll('prospect_activities') : Promise.resolve(null),
+          () => canAccessProspects ? safeFetchAll('prospect_follow_ups') : Promise.resolve(null),
+          () => canAccessProspects ? safeFetchAll('crm_appointments') : Promise.resolve(null),
           () => safeFetchAll('categories'),
           () => currentUser ? safeFetchAll('activity_reports') : Promise.resolve(null),
           () => currentUser ? safeFetchAll('weekly_reports') : Promise.resolve(null),
@@ -1122,7 +1154,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           facturePaiementsData, coutsData,
           scoringRulesData, objectifsData, classementsData, primesData, primeAuditLogsData,
           prospectsData, prospectActivitiesData,
-          prospectFollowUpsData, categoriesData,
+          prospectFollowUpsData, crmAppointmentsData, categoriesData,
           activityReportsData, weeklyReportsData,
           v2DailyReportsData, v2WeeklyReportsData,
           posCategoriesData, posBrandsData, posSuppliersData,
@@ -1176,7 +1208,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
               crmSupFacturesEnabled: resolveBool(p.crm_sup_factures_enabled, cachedUser?.crmSupFacturesEnabled, isDir),
               crmReportsEnabled: resolveBool(p.crm_reports_enabled, cachedUser?.crmReportsEnabled, crmDefault && !isDir),
               crmTeamReportsEnabled: resolveBool(p.crm_team_reports_enabled, cachedUser?.crmTeamReportsEnabled, isDir),
-              crmMenuOrderEnabled: resolveBool(p.crm_menu_order_enabled, cachedUser?.crmMenuOrderEnabled, isDir)
+              crmMenuOrderEnabled: resolveBool(p.crm_menu_order_enabled, cachedUser?.crmMenuOrderEnabled, isDir),
+              crmProspectsEnabled: resolveBool(p.crm_prospects_enabled, cachedUser?.crmProspectsEnabled, false),
+              crmCallCenterEnabled: resolveBool(p.crm_call_center_enabled, cachedUser?.crmCallCenterEnabled, false),
+              crmAppointmentsEnabled: resolveBool(p.crm_appointments_enabled, cachedUser?.crmAppointmentsEnabled, false)
             };
           });
           const mergedUsers = dedupeUsers(parsedUsers);
@@ -1462,24 +1497,57 @@ export function AppProvider({ children }: { children: ReactNode }) {
             id: p.id, prospectNumber: p.prospect_number, commercialId: p.commercial_id, serviceId: p.service_id, categoryId: p.category_id,
             type: p.type, name: p.name, company: p.company, phone: p.phone, email: p.email, address: p.address, city: p.city,
             source: p.source, interestLevel: p.interest_level, budget: p.budget, need: p.need, comments: p.comments,
-            status: p.status, responsibleId: p.responsible_id, createdAt: p.created_at, updatedAt: p.updated_at
+            status: p.status, responsibleId: p.responsible_id,
+            callCenterAssigneeId: p.call_center_assignee_id || undefined,
+            convertedClientId: p.converted_client_id || undefined,
+            createdAt: p.created_at, updatedAt: p.updated_at
           }));
-          const merged = mergeData(cachedProspects, parsedProspects);
+          const merged = mergeData(cachedProspects, parsedProspects).filter(prospect => {
+            if (currentUser?.role === 'Responsable') return true;
+            if (currentUser?.role === 'Commercial') {
+              return prospect.commercialId === currentUser.id
+                || prospect.responsibleId === currentUser.id
+                || (currentUser.crmCallCenterEnabled === true && prospect.callCenterAssigneeId === currentUser.id);
+            }
+            return false;
+          });
+          accessibleProspectIds = new Set(merged.map(prospect => prospect.id));
           setProspects(merged); await db.prospects.setItem('data', merged);
         }
         if (prospectActivitiesData && prospectActivitiesData.length > 0) {
           const parsedActivities = prospectActivitiesData.map((a: any) => ({
-            id: a.id, prospectId: a.prospect_id, type: a.type, description: a.description, date: a.date, createdBy: a.created_by
+            id: a.id, prospectId: a.prospect_id, type: a.type, description: a.description, date: a.date,
+            createdBy: a.created_by, outcome: a.outcome || undefined, durationSeconds: a.duration_seconds ?? undefined
           }));
-          const merged = mergeData(cachedProspectActivities, parsedActivities);
+          const merged = mergeData(cachedProspectActivities, parsedActivities)
+            .filter(activity => accessibleProspectIds.has(activity.prospectId));
           setProspectActivities(merged); await db.prospectActivities.setItem('data', merged);
         }
         if (prospectFollowUpsData && prospectFollowUpsData.length > 0) {
           const parsedFollowUps = prospectFollowUpsData.map((f: any) => ({
-            id: f.id, prospectId: f.prospect_id, date: f.date, time: f.time, priority: f.priority, observation: f.observation, status: f.status
+            id: f.id, prospectId: f.prospect_id, date: f.date, time: f.time, priority: f.priority,
+            observation: f.observation, status: f.status, type: f.type || 'Relance', assignedTo: f.assigned_to || undefined
           }));
-          const merged = mergeData(cachedProspectFollowUps, parsedFollowUps);
+          const merged = mergeData(cachedProspectFollowUps, parsedFollowUps)
+            .filter(followUp => accessibleProspectIds.has(followUp.prospectId));
           setProspectFollowUps(merged); await db.prospectFollowUps.setItem('data', merged);
+        }
+        if (crmAppointmentsData && crmAppointmentsData.length > 0) {
+          const parsedAppointments: ProspectAppointment[] = crmAppointmentsData.map((a: any) => ({
+            id: a.id,
+            prospectId: a.prospect_id,
+            scheduledAt: a.scheduled_at,
+            durationMinutes: a.duration_minutes,
+            assignedTo: a.assigned_to,
+            createdBy: a.created_by,
+            status: a.status,
+            resultNotes: a.result_notes || undefined,
+            createdAt: a.created_at,
+            updatedAt: a.updated_at
+          }));
+          const merged = mergeData(cachedCrmAppointments, parsedAppointments)
+            .filter(appointment => accessibleProspectIds.has(appointment.prospectId));
+          setCrmAppointments(merged); await db.crmAppointments.setItem('data', merged);
         }
         if (categoriesData && categoriesData.length > 0) {
           const parsedCategories = categoriesData.map((c: any) => ({ id: c.id, serviceId: c.service_id, name: c.name }));
@@ -2086,7 +2154,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
     inFlightRefreshRef.current = executeRefresh();
     return inFlightRefreshRef.current;
-  }, [currentUser]);
+  }, [currentUser, canAccessProspects, updateCurrentUser]);
 
   useEffect(() => { refreshData(); }, [refreshData]);
 
@@ -2116,6 +2184,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       prospects: ['prospects'],
       prospect_activities: ['prospect_activities'],
       prospect_follow_ups: ['prospect_follow_ups'],
+      crm_appointments: ['crm_appointments'],
       categories: ['categories'],
       activity_reports: ['activity_reports'],
       weekly_reports: ['weekly_reports'],
@@ -3052,7 +3121,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const convertProspect = async (prospectId: string): Promise<{ clientId: string }> => {
     const prospect = prospects.find(p => p.id === prospectId);
-    if (!prospect) return { clientId: '' };
+    if (!prospect) throw new Error('Prospect introuvable ou inaccessible.');
+    if (prospect.convertedClientId) return { clientId: prospect.convertedClientId };
+    if (prospect.status === 'Converti') {
+      throw new Error('Ce prospect est déjà converti mais aucun client lié n’est enregistré.');
+    }
     const clientId = uuidv4();
     const newClient: Client = {
       id: clientId,
@@ -3066,8 +3139,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
       commercialId: prospect.commercialId,
       serviceId: prospect.serviceId
     };
-    await addClient(newClient);
-    await updateProspect(prospectId, { status: 'Converti' });
+    const newClients = [...clients, newClient];
+    setClients(newClients);
+    await db.clients.setItem('data', newClients);
+
+    const convertedProspect = { ...prospect, status: 'Converti' as const, convertedClientId: clientId, updatedAt: new Date().toISOString() };
+    const newProspects = prospects.map(p => p.id === prospectId ? convertedProspect : p);
+    setProspects(newProspects);
+    await db.prospects.setItem('data', newProspects);
+    await queueSyncAction('CONVERT_PROSPECT', { prospectId, clientId });
 
     return { clientId };
   };
@@ -3109,6 +3189,25 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setProspectFollowUps(newFollowUps);
     await db.prospectFollowUps.setItem('data', newFollowUps);
     await queueSyncAction('DELETE_PROSPECT_FOLLOW_UP', { id });
+  };
+
+  const addCrmAppointment = async (appointment: ProspectAppointment) => {
+    const id = isUuid(appointment.id) ? appointment.id : uuidv4();
+    const now = new Date().toISOString();
+    const newAppointment = { ...appointment, id, createdAt: appointment.createdAt || now, updatedAt: now };
+    const next = [newAppointment, ...crmAppointments.filter(item => item.id !== id)];
+    setCrmAppointments(next);
+    await db.crmAppointments.setItem('data', next);
+    await queueSyncAction('INSERT_CRM_APPOINTMENT', newAppointment);
+  };
+
+  const updateCrmAppointment = async (id: string, data: Partial<ProspectAppointment>) => {
+    const next = crmAppointments.map(appointment =>
+      appointment.id === id ? { ...appointment, ...data, updatedAt: new Date().toISOString() } : appointment
+    );
+    setCrmAppointments(next);
+    await db.crmAppointments.setItem('data', next);
+    await queueSyncAction('UPDATE_CRM_APPOINTMENT', { id, ...data, updatedAt: new Date().toISOString() });
   };
 
   const upsertActivityReport = async (report: ActivityReport) => {
@@ -4394,7 +4493,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
           crmSupFacturesEnabled: user.crmSupFacturesEnabled ?? isDirRole,
           crmReportsEnabled: user.crmReportsEnabled ?? (crmDefaultNew && !isDirRole),
           crmTeamReportsEnabled: user.crmTeamReportsEnabled ?? isDirRole,
-          crmMenuOrderEnabled: user.crmMenuOrderEnabled ?? isDirRole
+          crmMenuOrderEnabled: user.crmMenuOrderEnabled ?? isDirRole,
+          crmProspectsEnabled: user.crmProspectsEnabled ?? false,
+          crmCallCenterEnabled: user.crmCallCenterEnabled ?? false,
+          crmAppointmentsEnabled: user.crmAppointmentsEnabled ?? false
         }),
       }
     );
@@ -4433,7 +4535,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
       crmSupFacturesEnabled: user.crmSupFacturesEnabled ?? isDirRole,
       crmReportsEnabled: user.crmReportsEnabled ?? (crmDefaultNew && !isDirRole),
       crmTeamReportsEnabled: user.crmTeamReportsEnabled ?? isDirRole,
-      crmMenuOrderEnabled: user.crmMenuOrderEnabled ?? isDirRole
+      crmMenuOrderEnabled: user.crmMenuOrderEnabled ?? isDirRole,
+      crmProspectsEnabled: user.crmProspectsEnabled ?? false,
+      crmCallCenterEnabled: user.crmCallCenterEnabled ?? false,
+      crmAppointmentsEnabled: user.crmAppointmentsEnabled ?? false
     };
     const newUsers = dedupeUsers([...users.filter(u => u.id !== newUser.id && u.email.trim().toLowerCase() !== newUser.email.trim().toLowerCase()), newUser]);
     setUsers(newUsers);
@@ -4466,6 +4571,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
     if (data.crmReportsEnabled !== undefined) payload.crm_reports_enabled = data.crmReportsEnabled;
     if (data.crmTeamReportsEnabled !== undefined) payload.crm_team_reports_enabled = data.crmTeamReportsEnabled;
     if (data.crmMenuOrderEnabled !== undefined) payload.crm_menu_order_enabled = data.crmMenuOrderEnabled;
+    if (data.crmProspectsEnabled !== undefined) payload.crm_prospects_enabled = data.crmProspectsEnabled;
+    if (data.crmCallCenterEnabled !== undefined) payload.crm_call_center_enabled = data.crmCallCenterEnabled;
+    if (data.crmAppointmentsEnabled !== undefined) payload.crm_appointments_enabled = data.crmAppointmentsEnabled;
     if (currentUser && currentUser.id === id) {
       updateCurrentUser(data);
     }
@@ -5733,8 +5841,26 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   };
 
+  const visibleProspects = !canAccessProspects
+    ? []
+    : currentUser?.role === 'Responsable'
+      ? prospects
+      : currentUser?.role === 'Commercial'
+        ? prospects.filter(p => p.commercialId === currentUser.id || p.responsibleId === currentUser.id)
+        : prospects.filter(p => p.callCenterAssigneeId === currentUser?.id);
+  const visibleProspectIds = new Set(visibleProspects.map(prospect => prospect.id));
+  const visibleProspectActivities = canAccessProspects
+    ? prospectActivities.filter(activity => visibleProspectIds.has(activity.prospectId))
+    : [];
+  const visibleProspectFollowUps = canAccessProspects
+    ? prospectFollowUps.filter(followUp => visibleProspectIds.has(followUp.prospectId))
+    : [];
+  const visibleCrmAppointments = canAccessProspects
+    ? crmAppointments.filter(appointment => visibleProspectIds.has(appointment.prospectId))
+    : [];
+
   return (
-    <AppContext.Provider value={{
+    <AppContext.Provider value={Object.assign({
       users, clients, quotes, sales, facturePaiements, couts, commissions, installments, scoringRules, objectifs, classements, primes, primeAuditLogs, prospects, prospectActivities, prospectFollowUps, categories, settings, services, prestations, loading, activityReports, weeklyReports, v2DailyReports, v2WeeklyReports, notifications, crmDocuments, crmFolders, posCategories, posBrands, posSuppliers, posProducts, posStockEntries, posStockMovements, posInventories, posCashSessions, posTransactions, posPayments, posDiscounts, posSettings, posReturns, posWorkspace, setPosWorkspace, suspendedCarts, addSuspendedCart, removeSuspendedCart, addClient, updateClient, deleteClient, recordPayment, addCout, updateCout, deleteCout, addObjectif, updateObjectif, deleteObjectif, proposePrime, validatePrime, rejectPrime, payPrime, updateScoringRule, addQuote, updateQuote, updateQuoteStatus, deleteQuote, addSale, updateSaleStatus, updateSale, deleteSale, recordInstallmentPayment, saveInstallmentsForSale, addCommission, updateCommissionStatus, deleteCommission, addProspect, updateProspect, deleteProspect, convertProspect, addProspectActivity, deleteProspectActivity, addProspectFollowUp, updateProspectFollowUp, deleteProspectFollowUp, upsertActivityReport, deleteActivityReport, saveWeeklyReport, markWeeklyReportSent, markWeeklyReportRead, markNotificationAsRead, markAllNotificationsAsRead, saveV2DailyReport, saveV2WeeklyReport, submitV2WeeklyReport, sendWeeklyReportReminder, reviewV2WeeklyReport, deleteV2WeeklyReport, deleteV2DailyReport, updateMyProfile, addCrmDocument, updateCrmDocument, deleteCrmDocument, downloadCrmDocument, getCrmDocumentBlob, addCrmFolder, updateCrmFolder, deleteCrmFolder, addCategory, deleteCategory, updateSettings, addUser, updateUser, toggleUserStatus, deleteUser, addPrestation, updatePrestation, deletePrestation, addService, updateService, deleteService, addPosCategory, updatePosCategory, deletePosCategory, addPosBrand, updatePosBrand, deletePosBrand, addPosSupplier, updatePosSupplier, deletePosSupplier, addPosProduct, updatePosProduct, deletePosProduct, mergePosProducts, repairLocalCatalog, findProductByBarcode, findProductByReference, searchProducts, getIncompleteProducts, updateProductBarcode, updateProductImage, importProducts, addPosStockEntry, updatePosStockEntry, deletePosStockEntry, addPosStockMovement, addPosInventory, updatePosInventory, deletePosInventory, addPosCashSession, updatePosCashSession, addPosTransaction, updatePosTransaction, voidPosTransaction, clearPosSalesHistory, deletePosMovementsByDateRange, addPosDiscount, updatePosDiscount, deletePosDiscount, updatePosSettings, addPosReturn, updatePosReturn, cancelPosReturn, productCompletions, importSessions, addProductCompletion, updateProductCompletion, deleteProductCompletion, addImportSession, updateImportSession, deleteImportSession, addImportError, completeProduct, refreshData, reconcilePosData: (opts?: { force?: boolean }) => reconcileLocalPosDataWithCloud(opts),
       // CRM Modules Responsables
       crmTiers, crmCommerciaux, crmPrestations, crmCaisse, crmCommissions, crmArticles, crmStockMouvements, crmMaintenance, crmTechniciens,
@@ -5750,7 +5876,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
       invoices, invoicePayments,
       addInvoice, updateInvoice, updateInvoiceStatus, deleteInvoice,
       addInvoicePayment, deleteInvoicePayment
-    }}>
+    }, {
+      prospects: visibleProspects,
+      prospectActivities: visibleProspectActivities,
+      prospectFollowUps: visibleProspectFollowUps,
+      crmAppointments: visibleCrmAppointments,
+      addCrmAppointment,
+      updateCrmAppointment,
+    })}>
       {children}
     </AppContext.Provider>
   );

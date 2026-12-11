@@ -40,6 +40,9 @@ export function Utilisateurs() {
     role: 'Responsable' as User['role'],
     posRole: '' as User['posRole'] | '',
     serviceId: '',
+    crmProspectsEnabled: false,
+    crmCallCenterEnabled: false,
+    crmAppointmentsEnabled: false,
   });
 
   const handleAdd = (e: React.FormEvent) => {
@@ -91,6 +94,9 @@ export function Utilisateurs() {
       role: u.role,
       posRole: u.posRole || '',
       serviceId: u.serviceId || '',
+      crmProspectsEnabled: u.crmProspectsEnabled === true,
+      crmCallCenterEnabled: u.crmCallCenterEnabled === true,
+      crmAppointmentsEnabled: u.crmAppointmentsEnabled === true,
     });
   };
 
@@ -102,6 +108,11 @@ export function Utilisateurs() {
       role: editForm.role,
       posRole: editForm.posRole ? (editForm.posRole as User['posRole']) : null,
       serviceId: editForm.serviceId,
+      ...(currentUser?.role === 'SuperAdmin' ? {
+        crmProspectsEnabled: editForm.crmProspectsEnabled,
+        crmCallCenterEnabled: editForm.crmCallCenterEnabled,
+        crmAppointmentsEnabled: editForm.crmAppointmentsEnabled,
+      } : {}),
     });
     setEditingUser(null);
   };
@@ -219,7 +230,16 @@ export function Utilisateurs() {
 
             <div>
               <label style={{ display: 'block', marginBottom: '8px', fontSize: '0.9rem', color: 'var(--color-text-muted)' }}>Rôle *</label>
-              <select className="table-input" required value={editForm.role} onChange={e => setEditForm({ ...editForm, role: e.target.value as User['role'] })}>
+              <select className="table-input" required value={editForm.role} onChange={e => {
+                const role = e.target.value as User['role'];
+                setEditForm({
+                  ...editForm,
+                  role,
+                  crmProspectsEnabled: ['Commercial', 'Responsable'].includes(role) && editForm.crmProspectsEnabled,
+                  crmCallCenterEnabled: ['Commercial', 'Responsable'].includes(role) && editForm.crmCallCenterEnabled,
+                  crmAppointmentsEnabled: ['Commercial', 'Responsable'].includes(role) && editForm.crmAppointmentsEnabled,
+                });
+              }}>
                 <option value="Caissier">Caissier</option>
                 <option value="Gerant">Gérant</option>
                 <option value="Encaisseur">Encaisseur</option>
@@ -253,6 +273,42 @@ export function Utilisateurs() {
                 {services.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
               </select>
             </div>
+
+            <fieldset style={{ gridColumn: '1 / -1', border: '1px solid var(--color-border)', borderRadius: 8, padding: 16 }}>
+              <legend style={{ padding: '0 8px', fontWeight: 600 }}>Accès aux modules CRM</legend>
+              <p style={{ color: 'var(--color-text-muted)', fontSize: '0.85rem', marginTop: 0 }}>
+                Seul le SuperAdmin peut modifier ces activations. Les accès restent limités selon le rôle de l’utilisateur.
+              </p>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '16px' }}>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                  <input
+                    type="checkbox"
+                    checked={editForm.crmProspectsEnabled}
+                    disabled={currentUser?.role !== 'SuperAdmin' || !['Commercial', 'Responsable'].includes(editForm.role)}
+                    onChange={e => setEditForm({ ...editForm, crmProspectsEnabled: e.target.checked })}
+                  />
+                  Prospects
+                </label>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                  <input
+                    type="checkbox"
+                    checked={editForm.crmCallCenterEnabled}
+                    disabled={currentUser?.role !== 'SuperAdmin' || !['Commercial', 'Responsable'].includes(editForm.role)}
+                    onChange={e => setEditForm({ ...editForm, crmCallCenterEnabled: e.target.checked })}
+                  />
+                  Call Center
+                </label>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                  <input
+                    type="checkbox"
+                    checked={editForm.crmAppointmentsEnabled}
+                    disabled={currentUser?.role !== 'SuperAdmin' || !['Commercial', 'Responsable'].includes(editForm.role)}
+                    onChange={e => setEditForm({ ...editForm, crmAppointmentsEnabled: e.target.checked })}
+                  />
+                  Rendez-vous
+                </label>
+              </div>
+            </fieldset>
 
             <div style={{ gridColumn: '1 / -1', display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '12px' }}>
               <button type="button" className="btn btn-secondary" onClick={() => setEditingUser(null)}>Annuler</button>

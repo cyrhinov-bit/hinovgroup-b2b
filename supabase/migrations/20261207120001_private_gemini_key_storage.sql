@@ -34,11 +34,23 @@ CREATE POLICY user_gemini_settings_delete_self
 REVOKE ALL ON TABLE public.user_gemini_settings FROM PUBLIC, anon;
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.user_gemini_settings TO authenticated;
 
-INSERT INTO public.user_gemini_settings (user_id, api_key)
-SELECT id, gemini_api_key
-FROM public.profiles
-WHERE gemini_api_key IS NOT NULL
-  AND BTRIM(gemini_api_key) <> ''
-ON CONFLICT (user_id) DO NOTHING;
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND table_name = 'profiles'
+      AND column_name = 'gemini_api_key'
+  ) THEN
+    INSERT INTO public.user_gemini_settings (user_id, api_key)
+    SELECT id, gemini_api_key
+    FROM public.profiles
+    WHERE gemini_api_key IS NOT NULL
+      AND BTRIM(gemini_api_key) <> ''
+    ON CONFLICT (user_id) DO NOTHING;
 
-ALTER TABLE public.profiles DROP COLUMN IF EXISTS gemini_api_key;
+    ALTER TABLE public.profiles DROP COLUMN IF EXISTS gemini_api_key;
+  END IF;
+END;
+$$;

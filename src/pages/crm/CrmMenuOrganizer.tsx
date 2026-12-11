@@ -5,7 +5,7 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { useAppContext } from '../../context/AppContext';
-import { CRM_MODULE_ACCESS, isCrmModuleAvailable } from '../../config/crmModuleAccess';
+import { CRM_MODULE_ACCESS, isCrmUserGrantModule } from '../../config/crmModuleAccess';
 import { getSavedCrmMenuOrder, loadCrmMenuOrder, saveCrmMenuOrder, resetCrmMenuOrder } from '../../utils/crmMenuOrder';
 import toast from 'react-hot-toast';
 
@@ -26,6 +26,9 @@ export const ALL_CRM_MENU_ITEMS: CrmMenuItemMeta[] = [
   { path: '/crm/prestations', label: 'Commandes & Prestations', color: '#10B981', bg: '#ECFDF5', description: 'Grille financière, devis, marges et encaissement', permissionKey: 'crmPrestationsEnabled', roles: CRM_MODULE_ACCESS.crmPrestationsEnabled },
   { path: '/crm/caisse', label: 'Caisse & Dépenses', color: '#EF4444', bg: '#FEF2F2', description: 'Journal de trésorerie, entrées/sorties et soldes', permissionKey: 'crmCaisseEnabled', roles: CRM_MODULE_ACCESS.crmCaisseEnabled },
   { path: '/crm/maintenance', label: 'Maintenance & Tickets', color: '#F59E0B', bg: '#FFFBEB', description: 'Interventions, tickets et suivi des pannes', permissionKey: 'crmMaintenanceEnabled', roles: CRM_MODULE_ACCESS.crmMaintenanceEnabled },
+  { path: '/crm/prospects', label: 'Prospects', color: '#2563EB', bg: '#EFF6FF', description: 'Gestion des prospects et conversion en client', permissionKey: 'crmProspectsEnabled', roles: CRM_MODULE_ACCESS.crmProspectsEnabled },
+  { path: '/crm/call-center', label: 'Call Center', color: '#0891B2', bg: '#ECFEFF', description: 'Appels, relances et prise de rendez-vous', permissionKey: 'crmCallCenterEnabled', roles: CRM_MODULE_ACCESS.crmCallCenterEnabled },
+  { path: '/crm/rendez-vous', label: 'Rendez-vous', color: '#7C3AED', bg: '#F5F3FF', description: 'Agenda et suivi des rendez-vous prospects', permissionKey: 'crmAppointmentsEnabled', roles: CRM_MODULE_ACCESS.crmAppointmentsEnabled },
   { path: '/crm/stocks', label: 'Stocks Métier', color: '#6366F1', bg: '#EEF2FF', description: 'Valorisation stocks, consommables et alertes rupture', permissionKey: 'crmStocksEnabled', roles: CRM_MODULE_ACCESS.crmStocksEnabled },
   { path: '/crm/tiers', label: 'Tiers & Apporteurs', color: '#8B5CF6', bg: '#F5F3FF', description: 'Annuaire partenaires, clients et apporteurs d\'affaires', permissionKey: 'crmTiersEnabled', roles: CRM_MODULE_ACCESS.crmTiersEnabled },
   { path: '/crm/commerciaux', label: 'Agents Commerciaux', color: '#0D9488', bg: '#F0FDFA', description: 'Fiches négociateurs, volume de vente et suivi contrats', permissionKey: 'crmCommerciauxEnabled', roles: CRM_MODULE_ACCESS.crmCommerciauxEnabled },
@@ -73,13 +76,23 @@ export function CrmMenuOrganizer() {
       // Règles Commerciales spécifiques
       if (isCommercial) {
         if (item.path === '/') return false;
-        if (item.permissionKey && currentUser[item.permissionKey] === false) return false;
+        if (item.permissionKey) {
+          if (isCrmUserGrantModule(item.permissionKey)) {
+            if (currentUser[item.permissionKey] !== true) return false;
+          } else if (currentUser[item.permissionKey] === false) {
+            return false;
+          }
+        }
         return true;
       }
 
       // Permissions CRM granulaires
       if (item.permissionKey) {
-        if (currentUser[item.permissionKey] === false) return false;
+        if (isCrmUserGrantModule(item.permissionKey)) {
+          if (currentUser[item.permissionKey] !== true) return false;
+        } else if (currentUser[item.permissionKey] === false) {
+          return false;
+        }
         if (item.permissionKey === 'crmTeamReportsEnabled' && !currentUser.crmTeamReportsEnabled && !isDirection) return false;
         if (item.permissionKey === 'crmMenuOrderEnabled' && !currentUser.crmMenuOrderEnabled && !isDirection) return false;
       }

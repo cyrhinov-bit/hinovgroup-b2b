@@ -304,6 +304,18 @@ a:hover {
   gap: var(--spacing-3);
   grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
 }
+.crm-prospect-form-fields > label,
+.crm-callcenter-fields > label {
+  display: grid;
+  gap: 6px;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--color-text-muted);
+}
+.crm-prospect-form-fields .table-input,
+.crm-callcenter-fields .table-input {
+  width: 100%;
+}
 .pos-page {
   padding: 20px;
   width: 100%;

@@ -5,6 +5,6 @@ export const sharedNavigation: SharedNavigationItem[] = [
   { path: '/devis', label: 'Devis' },
   { path: '/ventes', label: 'Ventes' },
   { path: '/clients', label: 'Clients' },
-  { path: '/prospects', label: 'Prospects' },
+  { path: '/crm/prospects', label: 'Prospects' },
   { path: '/pos', label: 'POS' },
 ];

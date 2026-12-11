@@ -48,6 +48,9 @@ import TestDashboard from './pages/TestDashboard';
 import { CrmPrestations } from './pages/crm/CrmPrestations';
 import { CrmCaisse } from './pages/crm/CrmCaisse';
 import { CrmMaintenance } from './pages/crm/CrmMaintenance';
+import { CrmProspects } from './pages/crm/CrmProspects';
+import { CrmCallCenter } from './pages/crm/CrmCallCenter';
+import { CrmAppointments } from './pages/crm/CrmAppointments';
 import { CrmStocks } from './pages/crm/CrmStocks';
 import { CrmTiers } from './pages/crm/CrmTiers';
 import { CrmCommerciaux } from './pages/crm/CrmCommerciaux';
@@ -195,7 +198,10 @@ function RequireCrmModule({ moduleKey, children }: { moduleKey: CrmModuleKey; ch
   const { currentUser, loading } = useAuth();
   if (loading) return null;
   if (!currentUser) return <Navigate to="/login" replace />;
-  if (!isCrmModuleAvailable(moduleKey, currentUser.role) || currentUser[moduleKey] === false) {
+  const enabled = ['crmProspectsEnabled', 'crmCallCenterEnabled', 'crmAppointmentsEnabled'].includes(moduleKey)
+    ? currentUser[moduleKey] === true
+    : currentUser[moduleKey] !== false;
+  if (!isCrmModuleAvailable(moduleKey, currentUser.role) || !enabled) {
     return <Navigate to="/" replace />;
   }
   return <>{children}</>;
@@ -253,6 +259,9 @@ function App() {
                     <Route path="crm/prestations" element={<RequireCrmModule moduleKey="crmPrestationsEnabled"><CrmPrestations /></RequireCrmModule>} />
                     <Route path="crm/caisse" element={<RequireCrmModule moduleKey="crmCaisseEnabled"><CrmCaisse /></RequireCrmModule>} />
                     <Route path="crm/maintenance" element={<RequireCrmModule moduleKey="crmMaintenanceEnabled"><CrmMaintenance /></RequireCrmModule>} />
+                    <Route path="crm/prospects" element={<RequireCrmModule moduleKey="crmProspectsEnabled"><CrmProspects /></RequireCrmModule>} />
+                    <Route path="crm/call-center" element={<RequireCrmModule moduleKey="crmCallCenterEnabled"><CrmCallCenter /></RequireCrmModule>} />
+                    <Route path="crm/rendez-vous" element={<RequireCrmModule moduleKey="crmAppointmentsEnabled"><CrmAppointments /></RequireCrmModule>} />
                     <Route path="crm/stocks" element={<RequireCrmModule moduleKey="crmStocksEnabled"><CrmStocks /></RequireCrmModule>} />
                     <Route path="crm/tiers" element={<RequireCrmModule moduleKey="crmTiersEnabled"><CrmTiers /></RequireCrmModule>} />
                     <Route path="crm/commerciaux" element={<RequireCrmModule moduleKey="crmCommerciauxEnabled"><CrmCommerciaux /></RequireCrmModule>} />

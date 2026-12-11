@@ -265,9 +265,10 @@ export type SyncActionType = 'INSERT_CLIENT' | 'UPDATE_CLIENT' | 'DELETE_CLIENT'
                              'INSERT_SALE' | 'UPDATE_SALE' | 'DELETE_SALE' |
                              'INSERT_COMMISSION' | 'UPDATE_COMMISSION' | 'DELETE_COMMISSION' |
                              'INSERT_INSTALLMENT' | 'UPDATE_INSTALLMENT' | 'DELETE_INSTALLMENT' |
-                             'INSERT_PROSPECT' | 'UPDATE_PROSPECT' | 'DELETE_PROSPECT' |
+                             'INSERT_PROSPECT' | 'UPDATE_PROSPECT' | 'DELETE_PROSPECT' | 'CONVERT_PROSPECT' |
                              'INSERT_PROSPECT_ACTIVITY' | 'DELETE_PROSPECT_ACTIVITY' |
                              'INSERT_PROSPECT_FOLLOW_UP' | 'UPDATE_PROSPECT_FOLLOW_UP' | 'DELETE_PROSPECT_FOLLOW_UP' |
+                             'INSERT_CRM_APPOINTMENT' | 'UPDATE_CRM_APPOINTMENT' |
                              'INSERT_ACTIVITY_REPORT' | 'UPDATE_ACTIVITY_REPORT' | 'DELETE_ACTIVITY_REPORT' |
                              'INSERT_WEEKLY_REPORT' | 'UPDATE_WEEKLY_REPORT' |
                              'INSERT_V2_DAILY_REPORT' | 'UPDATE_V2_DAILY_REPORT' | 'DELETE_V2_DAILY_REPORT' |
@@ -782,12 +783,15 @@ const ACTION_PRIORITY: Record<string, number> = {
   'UPDATE_CRM_INTERVENTION': 4,
   'INSERT_PROSPECT': 4,
   'UPDATE_PROSPECT': 4,
+  'CONVERT_PROSPECT': 5,
   'DELETE_PROSPECT': 6,
   'INSERT_PROSPECT_ACTIVITY': 4,
   'DELETE_PROSPECT_ACTIVITY': 6,
   'INSERT_PROSPECT_FOLLOW_UP': 4,
   'UPDATE_PROSPECT_FOLLOW_UP': 4,
   'DELETE_PROSPECT_FOLLOW_UP': 6,
+  'INSERT_CRM_APPOINTMENT': 4,
+  'UPDATE_CRM_APPOINTMENT': 4,
   'INSERT_ACTIVITY_REPORT': 4,
   'UPDATE_ACTIVITY_REPORT': 4,
   'DELETE_ACTIVITY_REPORT': 6,
@@ -1112,6 +1116,7 @@ export const processSyncQueue = async () => {
             address: action.payload.address || null,
             status: action.payload.status || 'Actif',
             commercial_id: action.payload.commercialId || null,
+            service_id: action.payload.serviceId || null,
             created_at: action.payload.createdAt || new Date().toISOString()
           }], { onConflict: 'id' });
           if (error) console.error('[Sync] INSERT_CLIENT échoué :', error.message);
@@ -1128,6 +1133,7 @@ export const processSyncQueue = async () => {
           if (data.company !== undefined) mappedData.company = data.company;
           if (data.address !== undefined) mappedData.address = data.address;
           if (data.status !== undefined) mappedData.status = data.status;
+          if (data.serviceId !== undefined) mappedData.service_id = data.serviceId || null;
           if (data.commercialId !== undefined) mappedData.commercial_id = data.commercialId;
           const { error } = await supabase.from('clients').update(mappedData).eq('id', id);
           if (error) console.error('[Sync] UPDATE_CLIENT échoué :', error.message);
@@ -1733,7 +1739,9 @@ export const processSyncQueue = async () => {
             need: action.payload.need || null,
             comments: action.payload.comments || null,
             status: action.payload.status,
-            responsible_id: isUuid(action.payload.responsibleId) ? action.payload.responsibleId : null
+            responsible_id: isUuid(action.payload.responsibleId) ? action.payload.responsibleId : null,
+            call_center_assignee_id: isUuid(action.payload.callCenterAssigneeId) ? action.payload.callCenterAssigneeId : null,
+            converted_client_id: isUuid(action.payload.convertedClientId) ? action.payload.convertedClientId : null
           }], { onConflict: 'id' });
           if (error) console.error('[Sync] INSERT_PROSPECT échoué :', error.message);
           success = checkResult(error);
@@ -1759,6 +1767,8 @@ export const processSyncQueue = async () => {
           if (updateData.commercialId !== undefined) mappedData.commercial_id = isUuid(updateData.commercialId) ? updateData.commercialId : null;
           if (updateData.serviceId !== undefined) mappedData.service_id = isUuid(updateData.serviceId) ? updateData.serviceId : null;
           if (updateData.responsibleId !== undefined) mappedData.responsible_id = isUuid(updateData.responsibleId) ? updateData.responsibleId : null;
+          if (updateData.callCenterAssigneeId !== undefined) mappedData.call_center_assignee_id = isUuid(updateData.callCenterAssigneeId) ? updateData.callCenterAssigneeId : null;
+          if (updateData.convertedClientId !== undefined) mappedData.converted_client_id = isUuid(updateData.convertedClientId) ? updateData.convertedClientId : null;
           if (updateData.updated_at !== undefined) mappedData.updated_at = updateData.updated_at;
           const { error } = await supabase.from('prospects').update(mappedData).eq('id', id);
           if (error) console.error('[Sync] UPDATE_PROSPECT échoué :', error.message);
@@ -1770,6 +1780,15 @@ export const processSyncQueue = async () => {
           success = checkResult(error);
           break;
         }
+        case 'CONVERT_PROSPECT': {
+          const { error } = await supabase.rpc('convert_prospect_to_client', {
+            p_prospect_id: action.payload.prospectId,
+            p_client_id: action.payload.clientId
+          });
+          if (error) console.error('[Sync] CONVERT_PROSPECT échoué :', error.message);
+          success = checkResult(error);
+          break;
+        }
         case 'INSERT_PROSPECT_ACTIVITY': {
           const { error } = await supabase.from('prospect_activities').upsert([{
             id: action.payload.id,
@@ -1777,7 +1796,9 @@ export const processSyncQueue = async () => {
             type: action.payload.type,
             description: action.payload.description || null,
             date: action.payload.date,
-            created_by: isUuid(action.payload.createdBy) ? action.payload.createdBy : null
+            created_by: isUuid(action.payload.createdBy) ? action.payload.createdBy : null,
+            outcome: action.payload.outcome || null,
+            duration_seconds: action.payload.durationSeconds ?? null
           }], { onConflict: 'id' });
           if (error) console.error('[Sync] INSERT_PROSPECT_ACTIVITY échoué :', error.message);
           success = checkResult(error);
@@ -1796,6 +1817,8 @@ export const processSyncQueue = async () => {
             time: action.payload.time || null,
             priority: action.payload.priority,
             observation: action.payload.observation || null,
+            type: action.payload.type || 'Relance',
+            assigned_to: isUuid(action.payload.assignedTo) ? action.payload.assignedTo : null,
             status: action.payload.status
           }], { onConflict: 'id' });
           if (error) console.error('[Sync] INSERT_PROSPECT_FOLLOW_UP échoué :', error.message);
@@ -1804,13 +1827,52 @@ export const processSyncQueue = async () => {
         }
         case 'UPDATE_PROSPECT_FOLLOW_UP': {
           const { id, ...updateData } = action.payload;
-          const { error } = await supabase.from('prospect_follow_ups').update({ status: updateData.status }).eq('id', id);
+          const mappedData: Record<string, unknown> = {};
+          if (updateData.date !== undefined) mappedData.date = updateData.date;
+          if (updateData.time !== undefined) mappedData.time = updateData.time;
+          if (updateData.priority !== undefined) mappedData.priority = updateData.priority;
+          if (updateData.observation !== undefined) mappedData.observation = updateData.observation;
+          if (updateData.status !== undefined) mappedData.status = updateData.status;
+          if (updateData.type !== undefined) mappedData.type = updateData.type;
+          if (updateData.assignedTo !== undefined) mappedData.assigned_to = isUuid(updateData.assignedTo) ? updateData.assignedTo : null;
+          const { error } = await supabase.from('prospect_follow_ups').update(mappedData).eq('id', id);
           if (error) console.error('[Sync] UPDATE_PROSPECT_FOLLOW_UP échoué :', error.message);
           success = checkResult(error);
           break;
         }
         case 'DELETE_PROSPECT_FOLLOW_UP': {
           const { error } = await supabase.from('prospect_follow_ups').delete().eq('id', action.payload.id);
+          success = checkResult(error);
+          break;
+        }
+        case 'INSERT_CRM_APPOINTMENT': {
+          const { error } = await supabase.from('crm_appointments').upsert([{
+            id: action.payload.id,
+            prospect_id: action.payload.prospectId,
+            scheduled_at: action.payload.scheduledAt,
+            duration_minutes: action.payload.durationMinutes,
+            assigned_to: action.payload.assignedTo,
+            created_by: action.payload.createdBy,
+            status: action.payload.status,
+            result_notes: action.payload.resultNotes || null,
+            created_at: action.payload.createdAt,
+            updated_at: action.payload.updatedAt
+          }], { onConflict: 'id' });
+          if (error) console.error('[Sync] INSERT_CRM_APPOINTMENT échoué :', error.message);
+          success = checkResult(error);
+          break;
+        }
+        case 'UPDATE_CRM_APPOINTMENT': {
+          const { id, ...data } = action.payload;
+          const mappedData: Record<string, unknown> = {};
+          if (data.scheduledAt !== undefined) mappedData.scheduled_at = data.scheduledAt;
+          if (data.durationMinutes !== undefined) mappedData.duration_minutes = data.durationMinutes;
+          if (data.assignedTo !== undefined) mappedData.assigned_to = data.assignedTo;
+          if (data.status !== undefined) mappedData.status = data.status;
+          if (data.resultNotes !== undefined) mappedData.result_notes = data.resultNotes || null;
+          if (data.updatedAt !== undefined) mappedData.updated_at = data.updatedAt;
+          const { error } = await supabase.from('crm_appointments').update(mappedData).eq('id', id);
+          if (error) console.error('[Sync] UPDATE_CRM_APPOINTMENT échoué :', error.message);
           success = checkResult(error);
           break;
         }
@@ -3849,6 +3911,12 @@ export const processSyncQueue = async () => {
           if (data.crm_reports_enabled !== undefined) mapped.crm_reports_enabled = data.crm_reports_enabled;
           if (data.crmTeamReportsEnabled !== undefined) mapped.crm_team_reports_enabled = data.crmTeamReportsEnabled;
           if (data.crm_team_reports_enabled !== undefined) mapped.crm_team_reports_enabled = data.crm_team_reports_enabled;
+          if (data.crmProspectsEnabled !== undefined) mapped.crm_prospects_enabled = data.crmProspectsEnabled;
+          if (data.crm_prospects_enabled !== undefined) mapped.crm_prospects_enabled = data.crm_prospects_enabled;
+          if (data.crmCallCenterEnabled !== undefined) mapped.crm_call_center_enabled = data.crmCallCenterEnabled;
+          if (data.crm_call_center_enabled !== undefined) mapped.crm_call_center_enabled = data.crm_call_center_enabled;
+          if (data.crmAppointmentsEnabled !== undefined) mapped.crm_appointments_enabled = data.crmAppointmentsEnabled;
+          if (data.crm_appointments_enabled !== undefined) mapped.crm_appointments_enabled = data.crm_appointments_enabled;
 
           let { error } = await supabase.from('profiles').update(mapped).eq('id', id);
           if (error && (error.message?.includes('column') || error.message?.includes('schema cache') || (error as any).code === 'PGRST204')) {
@@ -3953,6 +4021,9 @@ export const processSyncQueue = async () => {
           'INSERT_QUOTE': '⚠️ Échec de synchronisation d\'un devis.',
           'INSERT_SALE': '⚠️ Échec de synchronisation d\'une vente.',
           'INSERT_CLIENT': '⚠️ Échec de synchronisation d\'un client.',
+          'CONVERT_PROSPECT': '⚠️ Échec de conversion du prospect en client.',
+          'INSERT_CRM_APPOINTMENT': '⚠️ Échec de synchronisation du rendez-vous.',
+          'UPDATE_CRM_APPOINTMENT': '⚠️ Échec de mise à jour du rendez-vous.',
         };
         const message = labels[action.type] || `⚠️ Échec de synchronisation : ${action.type}`;
         let currentErrorsCount = 1;

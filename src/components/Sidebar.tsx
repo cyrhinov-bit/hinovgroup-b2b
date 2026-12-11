@@ -5,7 +5,7 @@ import {
   UserCircle, LogOut, Receipt, Coins, Target, ShoppingCart, Package, Truck, 
   ClipboardList, ClipboardCheck, Warehouse, Tag, BarChart3, DollarSign, RotateCcw, 
   FileSpreadsheet, Wallet, ToggleRight, Trophy, Sparkles, Bot, Building2, ShieldAlert,
-  History, ShoppingBag, Wrench, UserCheck, Award, Store, ArrowUpDown
+  History, ShoppingBag, Wrench, UserCheck, Award, Store, ArrowUpDown, CalendarDays
 } from 'lucide-react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
@@ -13,7 +13,7 @@ import { useAppContext } from '../context/AppContext';
 import { InstallButton } from './InstallButton';
 import './Sidebar.css';
 import type { User } from '../context/AppContext';
-import { CRM_MODULE_ACCESS } from '../config/crmModuleAccess';
+import { CRM_MODULE_ACCESS, isCrmUserGrantModule } from '../config/crmModuleAccess';
 import { getSavedCrmMenuOrder, loadCrmMenuOrder, CRM_MENU_ORDER_EVENT } from '../utils/crmMenuOrder';
 import toast from 'react-hot-toast';
 
@@ -154,6 +154,9 @@ export function Sidebar({ mobileOpen, setMobileOpen }: { mobileOpen?: boolean; s
     { label: 'Commandes', icon: ShoppingBag, path: '/crm/prestations', color: '#10B981', bg: '#ECFDF5', roles: CRM_MODULE_ACCESS.crmPrestationsEnabled, permissionKey: 'crmPrestationsEnabled' },
     { label: 'Caisse & Dépenses', icon: Wallet, path: '/crm/caisse', color: '#EF4444', bg: '#FEF2F2', roles: CRM_MODULE_ACCESS.crmCaisseEnabled, permissionKey: 'crmCaisseEnabled' },
     { label: 'Maintenance', icon: Wrench, path: '/crm/maintenance', color: '#F59E0B', bg: '#FFFBEB', roles: CRM_MODULE_ACCESS.crmMaintenanceEnabled, permissionKey: 'crmMaintenanceEnabled' },
+    { label: 'Prospects', icon: Target, path: '/crm/prospects', color: '#2563EB', bg: '#EFF6FF', roles: CRM_MODULE_ACCESS.crmProspectsEnabled, permissionKey: 'crmProspectsEnabled' },
+    { label: 'Call Center', icon: History, path: '/crm/call-center', color: '#0891B2', bg: '#ECFEFF', roles: CRM_MODULE_ACCESS.crmCallCenterEnabled, permissionKey: 'crmCallCenterEnabled' },
+    { label: 'Rendez-vous', icon: CalendarDays, path: '/crm/rendez-vous', color: '#7C3AED', bg: '#F5F3FF', roles: CRM_MODULE_ACCESS.crmAppointmentsEnabled, permissionKey: 'crmAppointmentsEnabled' },
     { label: 'Stocks Métier', icon: Package, path: '/crm/stocks', color: '#6366F1', bg: '#EEF2FF', roles: CRM_MODULE_ACCESS.crmStocksEnabled, permissionKey: 'crmStocksEnabled' },
     { label: 'Tiers & Apporteurs', icon: Users, path: '/crm/tiers', color: '#8B5CF6', bg: '#F5F3FF', roles: CRM_MODULE_ACCESS.crmTiersEnabled, permissionKey: 'crmTiersEnabled' },
     { label: 'Commerciaux', icon: UserCheck, path: '/crm/commerciaux', color: '#0D9488', bg: '#F0FDFA', roles: CRM_MODULE_ACCESS.crmCommerciauxEnabled, permissionKey: 'crmCommerciauxEnabled' },
@@ -259,8 +262,13 @@ export function Sidebar({ mobileOpen, setMobileOpen }: { mobileOpen?: boolean; s
       if (!hasCommercialRole) return false;
 
       // Par défaut actif pour les commerciaux sauf si explicitement désactivé à false
+      // (sauf les modules sur attribution stricte : Prospects, Call Center, Rendez-vous)
       if (item.permissionKey) {
-        if (currentUser[item.permissionKey] === false) return false;
+        if (isCrmUserGrantModule(item.permissionKey)) {
+          if (currentUser[item.permissionKey] !== true) return false;
+        } else if (currentUser[item.permissionKey] === false) {
+          return false;
+        }
         if (item.permissionKey === 'crmTeamReportsEnabled' && !currentUser.crmTeamReportsEnabled) return false;
       }
       return true;
@@ -272,7 +280,11 @@ export function Sidebar({ mobileOpen, setMobileOpen }: { mobileOpen?: boolean; s
 
     // Permissions CRM granulaires pour tous les collaborateurs
     if (!isPos && item.permissionKey) {
-      if (currentUser[item.permissionKey] === false) return false;
+      if (isCrmUserGrantModule(item.permissionKey)) {
+        if (currentUser[item.permissionKey] !== true) return false;
+      } else if (currentUser[item.permissionKey] === false) {
+        return false;
+      }
       if (item.permissionKey === 'crmTeamReportsEnabled' && !currentUser.crmTeamReportsEnabled && !isDirection) return false;
     }
 

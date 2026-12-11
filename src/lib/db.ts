@@ -33,6 +33,7 @@ export const db = {
   prospects: createStore('prospects'),
   prospectActivities: createStore('prospectActivities'),
   prospectFollowUps: createStore('prospectFollowUps'),
+  crmAppointments: createStore('crmAppointments'),
   activityReports: createStore('activityReports'),
   weeklyReports: createStore('weeklyReports'),
   v2DailyReports: createStore('v2DailyReports'),

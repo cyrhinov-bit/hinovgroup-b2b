@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { useAppContext } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import type { User } from '../../context/AppContext';
-import { isCrmModuleAvailable, type CrmModuleKey } from '../../config/crmModuleAccess';
+import { isCrmModuleAvailable, isCrmUserGrantModule, type CrmModuleKey } from '../../config/crmModuleAccess';
 import CrmMenuOrganizer from './CrmMenuOrganizer';
 import { 
   Shield, 
@@ -23,7 +23,10 @@ import {
   ClipboardList,
   ClipboardCheck,
   Truck,
-  ArrowUpDown
+  ArrowUpDown,
+  Target,
+  PhoneCall,
+  CalendarDays
 } from 'lucide-react';
 
 interface ModuleDef {
@@ -131,6 +134,30 @@ const CRM_MODULES: ModuleDef[] = [
     icon: <ArrowUpDown size={18} />,
     color: '#0891B2',
     badge: 'Module 12'
+  },
+  {
+    key: 'crmProspectsEnabled',
+    label: 'Prospects & Conversion',
+    shortDesc: 'Gestion des prospects, qualification, affectation Call Center et conversion en client',
+    icon: <Target size={18} />,
+    color: '#2563EB',
+    badge: 'Module 13'
+  },
+  {
+    key: 'crmCallCenterEnabled',
+    label: 'Call Center & Appels',
+    shortDesc: 'Appels téléphoniques directs, historique d\'appels, relances et prise de rendez-vous',
+    icon: <PhoneCall size={18} />,
+    color: '#0891B2',
+    badge: 'Module 14'
+  },
+  {
+    key: 'crmAppointmentsEnabled',
+    label: 'Rendez-vous Prospects',
+    shortDesc: 'Agenda des rendez-vous programmés, suivi et validation des rendez-vous effectués',
+    icon: <CalendarDays size={18} />,
+    color: '#7C3AED',
+    badge: 'Module 15'
   }
 ];
 
@@ -144,6 +171,9 @@ export default function CrmModulesManager() {
   const [currentTab, setCurrentTab] = useState<'activation' | 'organizer'>('activation');
 
   const isAdmin = ['Directeur', 'Directeur adjoint', 'SuperAdmin'].includes(currentUser?.role || '');
+  const canManageModule = (moduleKey: ModuleDef['key'], targetRole: string) =>
+    isCrmModuleAvailable(moduleKey, targetRole)
+    && (!isCrmUserGrantModule(moduleKey) || currentUser?.role === 'SuperAdmin');
 
   if (!isAdmin) {
     return (
@@ -168,7 +198,7 @@ export default function CrmModulesManager() {
   });
 
   const toggleModule = async (user: User, moduleKey: ModuleDef['key']) => {
-    if (!isCrmModuleAvailable(moduleKey, user.role)) return;
+    if (!canManageModule(moduleKey, user.role)) return;
     setSavingUserId(user.id);
     const currentValue = !!user[moduleKey];
     const nextValue = !currentValue;
@@ -192,7 +222,7 @@ export default function CrmModulesManager() {
       serviceId: user.serviceId
     };
     for (const mod of CRM_MODULES) {
-      if (isCrmModuleAvailable(mod.key, user.role)) updates[mod.key] = state;
+      if (canManageModule(mod.key, user.role)) updates[mod.key] = state;
     }
     try {
       await updateUser(user.id, updates);
@@ -334,7 +364,7 @@ export default function CrmModulesManager() {
       <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
         {eligibleUsers.map(user => {
           const isUserAdmin = ['Directeur', 'Directeur adjoint', 'SuperAdmin'].includes(user.role);
-          const availableModules = CRM_MODULES.filter(mod => isCrmModuleAvailable(mod.key, user.role));
+          const availableModules = CRM_MODULES.filter(mod => canManageModule(mod.key, user.role));
           const activeCount = availableModules.filter(mod => !!user[mod.key]).length;
           const expectedTotal = availableModules.length;
           const isFull = activeCount >= expectedTotal;
@@ -417,9 +447,9 @@ export default function CrmModulesManager() {
                 </div>
               </div>
 
-              {/* Grille des 7 modules pour cet utilisateur */}
+              {/* Grille des modules pour cet utilisateur */}
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))', gap: '12px' }}>
-                {CRM_MODULES.filter(mod => isCrmModuleAvailable(mod.key, user.role)).map(mod => {
+                {CRM_MODULES.filter(mod => canManageModule(mod.key, user.role)).map(mod => {
                   const isEnabled = !!user[mod.key];
                   return (
                     <div 

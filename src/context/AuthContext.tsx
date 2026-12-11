@@ -198,7 +198,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           crmSupFacturesEnabled: resolveBool(data.crm_sup_factures_enabled, cachedUser?.crmSupFacturesEnabled, isDir),
           crmReportsEnabled: resolveBool(data.crm_reports_enabled, cachedUser?.crmReportsEnabled, crmDefault && !isDir),
           crmTeamReportsEnabled: resolveBool(data.crm_team_reports_enabled, cachedUser?.crmTeamReportsEnabled, isDir),
-          crmMenuOrderEnabled: resolveBool(data.crm_menu_order_enabled, cachedUser?.crmMenuOrderEnabled, isDir)
+          crmMenuOrderEnabled: resolveBool(data.crm_menu_order_enabled, cachedUser?.crmMenuOrderEnabled, isDir),
+          crmProspectsEnabled: resolveBool(data.crm_prospects_enabled, cachedUser?.crmProspectsEnabled, false),
+          crmCallCenterEnabled: resolveBool(data.crm_call_center_enabled, cachedUser?.crmCallCenterEnabled, false),
+          crmAppointmentsEnabled: resolveBool(data.crm_appointments_enabled, cachedUser?.crmAppointmentsEnabled, false)
         };
 
         await hydrateGeminiKey(userId);
@@ -386,7 +389,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           crmSupFacturesEnabled: resolveBool(profile.crm_sup_factures_enabled, cachedUser?.crmSupFacturesEnabled, isDir),
           crmReportsEnabled: resolveBool(profile.crm_reports_enabled, cachedUser?.crmReportsEnabled, crmDefault && !isDir),
           crmTeamReportsEnabled: resolveBool(profile.crm_team_reports_enabled, cachedUser?.crmTeamReportsEnabled, isDir),
-          crmMenuOrderEnabled: resolveBool(profile.crm_menu_order_enabled, cachedUser?.crmMenuOrderEnabled, isDir)
+          crmMenuOrderEnabled: resolveBool(profile.crm_menu_order_enabled, cachedUser?.crmMenuOrderEnabled, isDir),
+          crmProspectsEnabled: resolveBool(profile.crm_prospects_enabled, cachedUser?.crmProspectsEnabled, false),
+          crmCallCenterEnabled: resolveBool(profile.crm_call_center_enabled, cachedUser?.crmCallCenterEnabled, false),
+          crmAppointmentsEnabled: resolveBool(profile.crm_appointments_enabled, cachedUser?.crmAppointmentsEnabled, false)
         };
         await hydrateGeminiKey(profile.id);
         logoutRequestedRef.current = false;
@@ -444,6 +450,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       crmReportsEnabled: crmDefault && !isDir,
       crmTeamReportsEnabled: isDir,
       crmMenuOrderEnabled: isDir,
+      crmProspectsEnabled: false,
+      crmCallCenterEnabled: false,
+      crmAppointmentsEnabled: false,
     };
     setCurrentUser(testUser);
     localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(testUser));
