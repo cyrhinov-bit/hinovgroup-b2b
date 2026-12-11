@@ -1227,7 +1227,7 @@ export function generateQuotePdf(
     doc.text(companyName, 10, 18);
   }
 
-  // Titre + date + numéro (sans fond, style d'origine avec icônes)
+  // Titre + objet + date + numéro (sans fond, style d'origine avec icônes)
   const titleY = 68;
   doc.setDrawColor(...DV_GREEN);
   doc.setLineWidth(0.8);
@@ -1236,14 +1236,10 @@ export function generateQuotePdf(
   doc.line(12.5, titleY - 5, 17.5, titleY - 5);
   doc.line(12.5, titleY - 3, 17.5, titleY - 3);
   doc.line(12.5, titleY - 1, 15.5, titleY - 1);
-  const titleFit = fitText(doc, `DEVIS ${quote.subject || ''}`.trim() || 'DEVIS', 92, 12, 8.5);
   doc.setFont('helvetica', 'bold');
-  doc.setFontSize(titleFit.size);
-  const wDevis = doc.getTextWidth('DEVIS ');
+  doc.setFontSize(13);
   setNavy();
   doc.text('DEVIS', 24, titleY);
-  doc.setTextColor(...DV_DARK);
-  doc.text(titleFit.text.slice(6), 24 + wDevis, titleY);
   doc.setLineWidth(1.1);
   const ulSegs: Array<[number, number, number]> = [DV_GREEN, DV_PURPLE, DV_ORANGE, DV_BLUE];
   const ulW = 72;
@@ -1251,19 +1247,8 @@ export function generateQuotePdf(
     doc.setDrawColor(...c);
     doc.line(24 + (ulW / 4) * i, titleY + 3, 24 + (ulW / 4) * (i + 1) - 0.8, titleY + 3);
   });
-  // Date + numéro avec pastilles (uniquement ici)
-  dvBadge(doc, 15, titleY + 12, 3, DV_GREEN, 'cal');
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(9.5);
-  setDark();
-  doc.text(cleanPdfText(`Date : ${dateFr}`), 21, titleY + 13.5);
-  dvBadge(doc, 15, titleY + 20, 3, DV_ORANGE, 'receipt');
-  doc.setFont('helvetica', 'bold');
-  const numFit = fitText(doc, `N° ${quote.quoteNumber}`, 92, 9.5, 7);
-  doc.setFontSize(numFit.size);
-  setNavy();
-  doc.text(numFit.text, 21, titleY + 21.5);
-  // Badge client vert (droite)
+
+  // Badge client vert (droite) : y = 59..76
   const badgeY = titleY - 9;
   doc.setFillColor(...DV_GREEN);
   doc.roundedRect(128, badgeY, 72, 17, 3, 3, 'F');
@@ -1304,8 +1289,46 @@ export function generateQuotePdf(
     doc.line(150, badgeY + 15.5, 194, badgeY + 15.5);
   }
 
+  // Objet du devis sur sa propre ligne sous le titre DEVIS (au format "Objet : xxxxxxxxxx")
+  const subjectText = cleanPdfText(quote.subject || '');
+  let metaStartY = titleY + 13.5;
+  if (subjectText) {
+    const objY = titleY + 13;
+    dvBadge(doc, 15, objY - 1.5, 3, DV_BLUE, 'doc');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(11);
+    setNavy();
+    const objLabel = 'Objet : ';
+    const objLabelW = doc.getTextWidth(objLabel);
+    doc.text(objLabel, 21, objY);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(11);
+    setDark();
+    const objMaxW = 198 - (21 + objLabelW);
+    const wrappedObj = (doc.splitTextToSize(subjectText, objMaxW) as string[]).slice(0, 3);
+    wrappedObj.forEach((line, idx) => {
+      doc.text(line, 21 + objLabelW, objY + idx * 4.8);
+    });
+    metaStartY = objY + (wrappedObj.length - 1) * 4.8 + 8.5;
+  }
+
+  // Date + numéro avec pastilles
+  dvBadge(doc, 15, metaStartY - 1.5, 3, DV_GREEN, 'cal');
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(9.5);
+  setDark();
+  doc.text(cleanPdfText(`Date : ${dateFr}`), 21, metaStartY);
+
+  const numY = metaStartY + 8;
+  dvBadge(doc, 15, numY - 1.5, 3, DV_ORANGE, 'receipt');
+  doc.setFont('helvetica', 'bold');
+  const numFit = fitText(doc, `N° ${quote.quoteNumber}`, 92, 9.5, 7);
+  doc.setFontSize(numFit.size);
+  setNavy();
+  doc.text(numFit.text, 21, numY);
+
   // Tableau : en-tête + lignes (pagination si long)
-  let y = drawTableHead(98);
+  let y = drawTableHead(Math.max(98, numY + 8.5));
   const rowLimit = 222;
   const newTablePage = () => {
     doc.addPage();
