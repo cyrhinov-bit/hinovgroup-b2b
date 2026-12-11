@@ -1,12 +1,16 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { 
   Plus, Search, Edit2, Trash2, Wrench, AlertTriangle, 
   CheckCircle, Clock, User, Building, Filter, Eye, 
-  Users, Phone, Mail, Award, CheckCircle2, UserX, AlertCircle, X
+  Users, Phone, Mail, Award, CheckCircle2, UserX, AlertCircle, X,
+  FileText, Download, Calendar
 } from 'lucide-react';
 import { useAppContext } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import { useConfirm } from '../../components/ConfirmModal';
+import { ReportPdfPreview, type ReportPdfPreviewData } from '../../components/ReportPdfPreview';
+import { generateMaintenanceReportPdf, downloadBlob, ensureDevisPdfAssets } from '../../lib/pdfUtils';
+import toast from 'react-hot-toast';
 import type { 
   InterventionMaintenance, PrioriteIntervention, StatutIntervention,
   TechnicienMaintenance, StatutTechnicien
@@ -31,7 +35,7 @@ const getInterventionPeriod = (intervention: InterventionMaintenance, fallbackYe
 
 export function CrmMaintenance() {
   const { 
-    crmMaintenance, crmTechniciens, crmTiers, clients, users, 
+    crmMaintenance, crmTechniciens, crmTiers, clients, users, settings,
     addCrmIntervention, updateCrmIntervention, deleteCrmIntervention,
     addCrmTechnicien, updateCrmTechnicien, deleteCrmTechnicien
   } = useAppContext();
@@ -50,7 +54,31 @@ export function CrmMaintenance() {
   const [selectedMonth, setSelectedMonth] = useState(currentMonth);
 
   // Navigation Tab
-  const [activeTab, setActiveTab] = useState<'TICKETS' | 'TECHNICIENS'>('TICKETS');
+  const [activeTab, setActiveTab] = useState<'TICKETS' | 'TECHNICIENS' | 'RAPPORT'>('TICKETS');
+
+  // Générateur de rapport PDF (plage de dates)
+  const formatLocalYmd = (d: Date) => {
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  };
+  const firstOfMonthStr = `${currentYear}-${String(currentMonth).padStart(2, '0')}-01`;
+  const todayYmdStr = formatLocalYmd(now);
+  const [reportStartDate, setReportStartDate] = useState<string>(firstOfMonthStr);
+  const [reportEndDate, setReportEndDate] = useState<string>(todayYmdStr);
+  const [reportClientFilter, setReportClientFilter] = useState<string>('ALL');
+  const [reportTechFilter, setReportTechFilter] = useState<string>('ALL');
+  const [reportStatusFilter, setReportStatusFilter] = useState<string>('ALL');
+  const [reportPriorityFilter, setReportPriorityFilter] = useState<string>('ALL');
+  const [reportSubject, setReportSubject] = useState<string>('');
+  const [reportNotes, setReportNotes] = useState<string>('');
+  const [reportPdfPreview, setReportPdfPreview] = useState<ReportPdfPreviewData | null>(null);
+  const [isGeneratingPdf, setIsGeneratingPdf] = useState<boolean>(false);
+
+  useEffect(() => {
+    ensureDevisPdfAssets().catch(() => {});
+  }, []);
 
   // Tickets Filter & Modal State
   const [searchTerm, setSearchTerm] = useState('');
@@ -77,8 +105,6 @@ export function CrmMaintenance() {
     priorite: 'MOYENNE',
     observation: '',
     travaux: '',
-    quantite: 1,
-    prix_unitaire: 0,
     technicien_assigne: '',
     statut: 'NOUVEAU',
     date_intervention: new Date().toISOString().split('T')[0]
@@ -172,8 +198,6 @@ export function CrmMaintenance() {
       priorite: 'MOYENNE',
       observation: '',
       travaux: '',
-      quantite: 1,
-      prix_unitaire: 0,
       technicien_assigne: defaultTech,
       statut: 'NOUVEAU',
       date_intervention: `${selectedYear}-${String(selectedMonth).padStart(2, '0')}-01`
@@ -193,8 +217,6 @@ export function CrmMaintenance() {
       priorite: m.priorite,
       observation: m.observation,
       travaux: m.travaux,
-      quantite: m.quantite || 1,
-      prix_unitaire: m.prix_unitaire || 0,
       technicien_assigne: m.technicien_assigne,
       statut: m.statut,
       date_intervention: m.date_intervention || new Date().toISOString().split('T')[0]
@@ -231,9 +253,9 @@ export function CrmMaintenance() {
       priorite: formData.priorite || 'MOYENNE',
       observation: formData.observation?.trim() || '',
       travaux: formData.travaux?.trim() || '',
-      quantite: Number(formData.quantite) || 1,
-      prix_unitaire: Number(formData.prix_unitaire) || 0,
-      prix_total: (Number(formData.quantite) || 1) * (Number(formData.prix_unitaire) || 0),
+      quantite: editingIntervention?.quantite ?? 1,
+      prix_unitaire: editingIntervention?.prix_unitaire ?? 0,
+      prix_total: editingIntervention?.prix_total ?? 0,
       technicien_assigne: formData.technicien_assigne.trim(),
       statut: formData.statut || 'NOUVEAU',
       date_intervention: formData.date_intervention,
@@ -413,6 +435,140 @@ export function CrmMaintenance() {
   const enInterventionCount = filteredTechniciens.filter(t => t.statut === 'EN_INTERVENTION').length;
   const indisponiblesCount = filteredTechniciens.filter(t => ['CONGE', 'INACTIF'].includes(t.statut)).length;
 
+  // ----------------------------------------------------
+  // GÉNÉRATEUR DE RAPPORT PDF (Plage de dates)
+  // ----------------------------------------------------
+  const isInvalidDateRange = Boolean(reportStartDate && reportEndDate && reportStartDate > reportEndDate);
+
+  const reportInterventions = useMemo(() => {
+    if (isInvalidDateRange) return [];
+    return ownerInterventions.filter(m => {
+      const rawDate = (m.date_intervention || m.created_at || '').slice(0, 10);
+      if (!rawDate) return false;
+      if (reportStartDate && rawDate < reportStartDate) return false;
+      if (reportEndDate && rawDate > reportEndDate) return false;
+      if (reportClientFilter !== 'ALL') {
+        const matchesClient =
+          m.client_id === reportClientFilter ||
+          (m.client_nom && clientsList.find(c => c.id === reportClientFilter)?.nom === m.client_nom);
+        if (!matchesClient) return false;
+      }
+      if (reportTechFilter !== 'ALL' && m.technicien_assigne !== reportTechFilter) return false;
+      if (reportStatusFilter !== 'ALL' && m.statut !== reportStatusFilter) return false;
+      if (reportPriorityFilter !== 'ALL' && m.priorite !== reportPriorityFilter) return false;
+      return true;
+    }).sort((a, b) => {
+      const da = (a.date_intervention || a.created_at || '').slice(0, 10);
+      const db = (b.date_intervention || b.created_at || '').slice(0, 10);
+      return da.localeCompare(db);
+    });
+  }, [
+    ownerInterventions,
+    reportStartDate,
+    reportEndDate,
+    reportClientFilter,
+    reportTechFilter,
+    reportStatusFilter,
+    reportPriorityFilter,
+    isInvalidDateRange,
+    clientsList
+  ]);
+
+  const reportStats = useMemo(() => {
+    const total = reportInterventions.length;
+    const resolved = reportInterventions.filter(m => ['CLOTURE', 'TERMINE_A_FACTURER', 'TERMINEE'].includes(m.statut)).length;
+    const inProgress = reportInterventions.filter(m => ['NOUVEAU', 'EN_COURS', 'EN_ATTENTE_PIECE', 'EN_ATTENTE'].includes(m.statut)).length;
+    return { total, resolved, inProgress };
+  }, [reportInterventions]);
+
+  const applyPresetRange = (preset: 'THIS_MONTH' | 'PREV_MONTH' | 'LAST_30' | 'QUARTER') => {
+    const end = new Date();
+    let start = new Date();
+    if (preset === 'THIS_MONTH') {
+      start = new Date(end.getFullYear(), end.getMonth(), 1);
+    } else if (preset === 'PREV_MONTH') {
+      start = new Date(end.getFullYear(), end.getMonth() - 1, 1);
+      end.setTime(new Date(end.getFullYear(), end.getMonth(), 0).getTime());
+    } else if (preset === 'LAST_30') {
+      start.setDate(end.getDate() - 30);
+    } else if (preset === 'QUARTER') {
+      start.setMonth(end.getMonth() - 3);
+    }
+    setReportStartDate(formatLocalYmd(start));
+    setReportEndDate(formatLocalYmd(end));
+  };
+
+  const buildMaintenanceReportPdfBlob = async () => {
+    await ensureDevisPdfAssets();
+    const selectedClientObj = reportClientFilter !== 'ALL' ? clientsList.find(c => c.id === reportClientFilter) : undefined;
+    const clientLabel = selectedClientObj
+      ? selectedClientObj.nom
+      : isViewingOtherUser
+        ? crmUsers.find(u => u.id === selectedUserId)?.name || 'COLLABORATEUR'
+        : 'TOUS LES CLIENTS';
+
+    return generateMaintenanceReportPdf(
+      {
+        interventions: reportInterventions,
+        startDate: reportStartDate,
+        endDate: reportEndDate,
+        subject: reportSubject.trim() || undefined,
+        clientLabel,
+        notes: reportNotes.trim() || undefined,
+        authorName: currentUser?.name || undefined,
+      },
+      settings
+    );
+  };
+
+  const getReportFilename = () => {
+    const startPart = reportStartDate || 'debut';
+    const endPart = reportEndDate || 'fin';
+    return `Rapport_Maintenance_${startPart}_au_${endPart}.pdf`;
+  };
+
+  const handlePreviewMaintenancePdf = async () => {
+    if (isInvalidDateRange) {
+      toast.error('La date de début doit être antérieure ou égale à la date de fin.');
+      return;
+    }
+    setIsGeneratingPdf(true);
+    try {
+      const blob = await buildMaintenanceReportPdfBlob();
+      const blobUrl = URL.createObjectURL(blob);
+      const filename = getReportFilename();
+      setReportPdfPreview({
+        blobUrl,
+        filename,
+        title: `Rapport de Maintenance (${reportStartDate || '...'} → ${reportEndDate || '...'})`,
+        onDownload: () => downloadBlob(blob, filename),
+      });
+    } catch (err) {
+      console.error('Erreur génération aperçu PDF maintenance:', err);
+      toast.error('Impossible de générer l\'aperçu du rapport PDF.');
+    } finally {
+      setIsGeneratingPdf(false);
+    }
+  };
+
+  const handleDownloadMaintenancePdf = async () => {
+    if (isInvalidDateRange) {
+      toast.error('La date de début doit être antérieure ou égale à la date de fin.');
+      return;
+    }
+    setIsGeneratingPdf(true);
+    try {
+      const blob = await buildMaintenanceReportPdfBlob();
+      downloadBlob(blob, getReportFilename());
+      toast.success('Rapport de maintenance téléchargé.');
+    } catch (err) {
+      console.error('Erreur téléchargement PDF maintenance:', err);
+      toast.error('Impossible de télécharger le rapport PDF.');
+    } finally {
+      setIsGeneratingPdf(false);
+    }
+  };
+
   if (!isDirecteur && currentUser?.crmMaintenanceEnabled === false) {
     return (
       <div className="dashboard" style={{ textAlign: 'center', padding: '60px 20px' }}>
@@ -451,15 +607,16 @@ export function CrmMaintenance() {
               ))}
             </select>
           )}
-          {!isViewingOtherUser && activeTab === 'TICKETS' ? (
+          {!isViewingOtherUser && activeTab === 'TICKETS' && (
             <button className="btn btn-primary" onClick={handleOpenAddTicket}>
               <Plus size={16} style={{ marginRight: '8px' }} /> Nouveau Ticket
             </button>
-          ) : !isViewingOtherUser ? (
+          )}
+          {!isViewingOtherUser && activeTab === 'TECHNICIENS' && (
             <button className="btn btn-primary" onClick={handleOpenAddTech}>
               <Plus size={16} style={{ marginRight: '8px' }} /> Nouveau Technicien
             </button>
-          ) : null}
+          )}
         </div>
       </div>
       {isViewingOtherUser && (
@@ -532,6 +689,28 @@ export function CrmMaintenance() {
           }}>
             {totalTechs}
           </span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveTab('RAPPORT')}
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '8px',
+            padding: '10px 18px',
+            background: 'transparent',
+            border: 'none',
+            borderBottom: activeTab === 'RAPPORT' ? '3px solid var(--color-primary)' : '3px solid transparent',
+            color: activeTab === 'RAPPORT' ? 'var(--color-primary)' : 'var(--color-text-muted)',
+            fontWeight: activeTab === 'RAPPORT' ? 700 : 500,
+            fontSize: '0.95rem',
+            cursor: 'pointer',
+            transition: 'all 0.2s ease'
+          }}
+        >
+          <FileText size={18} />
+          <span>Générateur de Rapport</span>
         </button>
       </div>
 
@@ -988,6 +1167,231 @@ export function CrmMaintenance() {
       )}
 
       {/* ========================================================================= */}
+      {/* VUE 3 : GÉNÉRATEUR DE RAPPORT PDF (PLAGE DE DATES) */}
+      {/* ========================================================================= */}
+      {activeTab === 'RAPPORT' && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
+          {/* Configuration de la plage et des filtres */}
+          <div className="card" style={{ padding: '20px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '12px', marginBottom: '16px', paddingBottom: '14px', borderBottom: '1px solid var(--color-border)' }}>
+              <div>
+                <h3 style={{ margin: 0, display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <Calendar size={20} color="var(--color-primary)" />
+                  Paramètres du Rapport de Maintenance
+                </h3>
+                <p style={{ margin: '4px 0 0', fontSize: '0.85rem', color: 'var(--color-text-muted)' }}>
+                  Sélectionnez librement la plage de dates (ex : du 5 octobre au 2 décembre) puis prévisualisez ou téléchargez le PDF officiel.
+                </p>
+              </div>
+
+              <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                <button type="button" className="btn btn-secondary" style={{ fontSize: '0.8rem', padding: '6px 10px' }} onClick={() => applyPresetRange('THIS_MONTH')}>
+                  Ce mois
+                </button>
+                <button type="button" className="btn btn-secondary" style={{ fontSize: '0.8rem', padding: '6px 10px' }} onClick={() => applyPresetRange('PREV_MONTH')}>
+                  Mois précédent
+                </button>
+                <button type="button" className="btn btn-secondary" style={{ fontSize: '0.8rem', padding: '6px 10px' }} onClick={() => applyPresetRange('LAST_30')}>
+                  30 derniers jours
+                </button>
+                <button type="button" className="btn btn-secondary" style={{ fontSize: '0.8rem', padding: '6px 10px' }} onClick={() => applyPresetRange('QUARTER')}>
+                  3 derniers mois
+                </button>
+              </div>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '14px', marginBottom: '16px' }}>
+              <div>
+                <label style={{ display: 'block', marginBottom: '6px', fontSize: '0.85rem', fontWeight: 600 }}>Date de début *</label>
+                <input
+                  type="date"
+                  className="table-input"
+                  value={reportStartDate}
+                  onChange={e => setReportStartDate(e.target.value)}
+                />
+              </div>
+
+              <div>
+                <label style={{ display: 'block', marginBottom: '6px', fontSize: '0.85rem', fontWeight: 600 }}>Date de fin *</label>
+                <input
+                  type="date"
+                  className="table-input"
+                  value={reportEndDate}
+                  onChange={e => setReportEndDate(e.target.value)}
+                />
+              </div>
+
+              <div>
+                <label style={{ display: 'block', marginBottom: '6px', fontSize: '0.85rem', fontWeight: 600 }}>Client concerné</label>
+                <select className="table-input" value={reportClientFilter} onChange={e => setReportClientFilter(e.target.value)}>
+                  <option value="ALL">Tous les clients</option>
+                  {clientsList.map(c => (
+                    <option key={c.id} value={c.id}>{c.nom}</option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label style={{ display: 'block', marginBottom: '6px', fontSize: '0.85rem', fontWeight: 600 }}>Technicien</label>
+                <select className="table-input" value={reportTechFilter} onChange={e => setReportTechFilter(e.target.value)}>
+                  <option value="ALL">Tous les techniciens</option>
+                  {crmTechniciens.map(t => (
+                    <option key={t.id} value={t.nom}>{t.nom}</option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label style={{ display: 'block', marginBottom: '6px', fontSize: '0.85rem', fontWeight: 600 }}>Statut</label>
+                <select className="table-input" value={reportStatusFilter} onChange={e => setReportStatusFilter(e.target.value)}>
+                  <option value="ALL">Tous les statuts</option>
+                  <option value="NOUVEAU">Nouveau</option>
+                  <option value="EN_COURS">En cours</option>
+                  <option value="EN_ATTENTE_PIECE">Attente Pièce</option>
+                  <option value="TERMINE_A_FACTURER">Terminé (À Facturer)</option>
+                  <option value="CLOTURE">Clôturé</option>
+                  <option value="ANNULE">Annulé</option>
+                </select>
+              </div>
+
+              <div>
+                <label style={{ display: 'block', marginBottom: '6px', fontSize: '0.85rem', fontWeight: 600 }}>Priorité</label>
+                <select className="table-input" value={reportPriorityFilter} onChange={e => setReportPriorityFilter(e.target.value)}>
+                  <option value="ALL">Toutes les priorités</option>
+                  <option value="URGENTE">Urgente</option>
+                  <option value="HAUTE">Haute</option>
+                  <option value="MOYENNE">Moyenne</option>
+                  <option value="BASSE">Basse</option>
+                </select>
+              </div>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '14px', marginBottom: '16px' }}>
+              <div>
+                <label style={{ display: 'block', marginBottom: '6px', fontSize: '0.85rem', fontWeight: 600 }}>Objet / Sous-titre du rapport (optionnel)</label>
+                <input
+                  type="text"
+                  className="table-input"
+                  placeholder="Ex : Bilan des interventions préventives et curatives"
+                  value={reportSubject}
+                  onChange={e => setReportSubject(e.target.value)}
+                />
+              </div>
+
+              <div>
+                <label style={{ display: 'block', marginBottom: '6px', fontSize: '0.85rem', fontWeight: 600 }}>Observations générales (optionnel)</label>
+                <input
+                  type="text"
+                  className="table-input"
+                  placeholder="Synthèse ou recommandations affichées en bas du rapport..."
+                  value={reportNotes}
+                  onChange={e => setReportNotes(e.target.value)}
+                />
+              </div>
+            </div>
+
+            {isInvalidDateRange && (
+              <div style={{ padding: '10px 14px', borderRadius: '8px', background: 'rgba(239, 68, 68, 0.1)', color: '#DC2626', fontSize: '0.88rem', marginBottom: '14px', display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <AlertCircle size={16} />
+                La date de début doit être antérieure ou égale à la date de fin.
+              </div>
+            )}
+
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px', paddingTop: '12px', borderTop: '1px solid var(--color-border)' }}>
+              <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={isGeneratingPdf || isInvalidDateRange}
+                  onClick={handlePreviewMaintenancePdf}
+                  style={{ display: 'flex', alignItems: 'center', gap: '8px' }}
+                >
+                  <Eye size={16} />
+                  <span>{isGeneratingPdf ? 'Génération...' : 'Prévisualiser le PDF'}</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={isGeneratingPdf || isInvalidDateRange}
+                  onClick={handleDownloadMaintenancePdf}
+                  style={{ display: 'flex', alignItems: 'center', gap: '8px' }}
+                >
+                  <Download size={16} />
+                  <span>{isGeneratingPdf ? 'Génération...' : 'Télécharger le PDF'}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* KPIs de la plage sélectionnée */}
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '16px' }}>
+            <div className="card" style={{ padding: '16px' }}>
+              <div style={{ color: 'var(--color-text-muted)', fontSize: '0.85rem' }}>Interventions sur la période</div>
+              <div style={{ fontSize: '1.4rem', fontWeight: 700 }}>{reportStats.total}</div>
+            </div>
+            <div className="card" style={{ padding: '16px', borderLeft: '4px solid #059669' }}>
+              <div style={{ color: 'var(--color-text-muted)', fontSize: '0.85rem' }}>Résolues / Clôturées</div>
+              <div style={{ fontSize: '1.4rem', fontWeight: 700, color: '#059669' }}>{reportStats.resolved}</div>
+            </div>
+            <div className="card" style={{ padding: '16px', borderLeft: '4px solid #2563EB' }}>
+              <div style={{ color: 'var(--color-text-muted)', fontSize: '0.85rem' }}>En cours / En attente</div>
+              <div style={{ fontSize: '1.4rem', fontWeight: 700, color: '#2563EB' }}>{reportStats.inProgress}</div>
+            </div>
+          </div>
+
+          {/* Aperçu du tableau des interventions incluses */}
+          <div className="card" style={{ padding: '0', overflow: 'hidden' }}>
+            <div style={{ padding: '14px 18px', borderBottom: '1px solid var(--color-border)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+              <strong>Aperçu des interventions incluses ({reportInterventions.length})</strong>
+              <span style={{ fontSize: '0.82rem', color: 'var(--color-text-muted)' }}>
+                Plage : {reportStartDate || '…'} → {reportEndDate || '…'}
+              </span>
+            </div>
+            <div className="table-responsive">
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Référence</th>
+                    <th>Date</th>
+                    <th>Client / Site</th>
+                    <th>Équipement</th>
+                    <th>Travaux / Diagnostic</th>
+                    <th>Technicien</th>
+                    <th>Statut</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {reportInterventions.map(m => (
+                    <tr key={m.id}>
+                      <td data-label="Référence"><strong>{m.reference}</strong></td>
+                      <td data-label="Date">{(m.date_intervention || m.created_at || '').slice(0, 10) || '—'}</td>
+                      <td data-label="Client / Site">
+                        {m.client_nom && <div style={{ fontWeight: 600 }}>{m.client_nom}</div>}
+                        <div style={{ fontSize: '0.82rem', color: 'var(--color-text-muted)' }}>{m.site_agence}</div>
+                      </td>
+                      <td data-label="Équipement">{m.equipement}</td>
+                      <td data-label="Travaux / Diagnostic" style={{ maxWidth: '280px' }}>
+                        <div style={{ fontSize: '0.82rem' }}>{m.travaux || m.observation || '—'}</div>
+                      </td>
+                      <td data-label="Technicien">{m.technicien_assigne}</td>
+                      <td data-label="Statut">{getStatusBadge(m.statut)}</td>
+                    </tr>
+                  ))}
+                  {reportInterventions.length === 0 && (
+                    <tr>
+                      <td colSpan={7} style={{ textAlign: 'center', padding: '32px', color: 'var(--color-text-muted)' }}>
+                        Aucune intervention trouvée pour cette plage de dates et ces filtres.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
       {/* MODAL : TICKET D'INTERVENTION */}
       {/* ========================================================================= */}
       {showTicketModal && (
@@ -1168,28 +1572,6 @@ export function CrmMaintenance() {
                   className="table-input"
                   value={formData.date_intervention || ''}
                   onChange={e => setFormData({ ...formData, date_intervention: e.target.value })}
-                />
-              </div>
-
-              <div>
-                <label style={{ display: 'block', marginBottom: '6px', fontSize: '0.85rem', color: 'var(--color-text-muted)' }}>Quantité (Forfaits / Unités)</label>
-                <input
-                  type="number"
-                  min="1"
-                  className="table-input"
-                  value={formData.quantite || 1}
-                  onChange={e => setFormData({ ...formData, quantite: Number(e.target.value) })}
-                />
-              </div>
-
-              <div style={{ gridColumn: '1 / -1' }}>
-                <label style={{ display: 'block', marginBottom: '6px', fontSize: '0.85rem', color: 'var(--color-text-muted)' }}>Prix Unitaire Facturé (FCFA)</label>
-                <input
-                  type="number"
-                  min="0"
-                  className="table-input"
-                  value={formData.prix_unitaire || 0}
-                  onChange={e => setFormData({ ...formData, prix_unitaire: Number(e.target.value) })}
                 />
               </div>
 
@@ -1374,6 +1756,12 @@ export function CrmMaintenance() {
           </div>
         </div>
       )}
+
+      {/* MODAL : PRÉVISUALISATION PDF RAPPORT DE MAINTENANCE */}
+      <ReportPdfPreview
+        preview={reportPdfPreview}
+        onClose={() => setReportPdfPreview(null)}
+      />
     </div>
   );
 }

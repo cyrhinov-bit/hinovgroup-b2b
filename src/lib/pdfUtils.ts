@@ -1,5 +1,6 @@
 import { jsPDF } from 'jspdf';
 import type { Quote, Sale, Client, AppSettings, ActivityReport, WeeklyReport, User, Prospect, Service, Category, Invoice, InvoicePayment } from '../context/AppContext';
+import type { InterventionMaintenance } from '../types/crmModules';
 
 export function downloadBlob(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
@@ -2095,6 +2096,285 @@ export function generateBonLivraisonPdf(
   doc.setTextColor(...DV_GRAY);
   doc.text('Livré le : ______________________', 54, y + 43, { align: 'center' });
   doc.text('Reçu le : ______________________', 156, y + 43, { align: 'center' });
+
+  // ---- Pied de page identique au devis (toutes les pages) ----
+  const totalPages = doc.getNumberOfPages();
+  for (let p = 1; p <= totalPages; p++) {
+    doc.setPage(p);
+    drawDocumentFooter(doc, settings, companyName, p, totalPages);
+  }
+
+  return doc.output('blob');
+}
+
+export interface MaintenanceReportPdfOptions {
+  interventions: InterventionMaintenance[];
+  startDate: string;
+  endDate: string;
+  subject?: string;
+  clientLabel?: string;
+  notes?: string;
+  authorName?: string;
+  reportNumber?: string;
+}
+
+const MAINT_STATUS_LABELS: Record<string, string> = {
+  NOUVEAU: 'Nouveau',
+  EN_ATTENTE_PIECE: 'Att. pièce',
+  EN_COURS: 'En cours',
+  TERMINE_A_FACTURER: 'Terminé',
+  CLOTURE: 'Clôturé',
+  ANNULE: 'Annulé',
+  EN_ATTENTE: 'En attente',
+  TERMINEE: 'Terminée',
+  ANNULEE: 'Annulée',
+};
+
+const MAINT_PRIORITY_LABELS: Record<string, string> = {
+  BASSE: 'Basse',
+  MOYENNE: 'Moyenne',
+  HAUTE: 'Haute',
+  URGENTE: 'Urgente',
+};
+
+/**
+ * Génère le rapport PDF des interventions de maintenance sur une plage de dates,
+ * en reprenant exactement l'identité graphique du PDF des devis (bannière,
+ * bloc titre avec pastilles, badge vert, tableau aux filets multicolores,
+ * cartes récapitulatives, cachet et pied de page).
+ */
+export function generateMaintenanceReportPdf(
+  options: MaintenanceReportPdfOptions,
+  settings: AppSettings,
+): Blob {
+  const doc = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
+  const companyName = (settings.companyName || 'HINOV GROUP').toUpperCase();
+  const todayStr = new Date().toISOString().split('T')[0];
+  const dateFr = formatDateFr(todayStr);
+  const startFr = formatDateFr(options.startDate);
+  const endFr = formatDateFr(options.endDate);
+  const periodText = startFr && endFr
+    ? `Période : Du ${startFr} au ${endFr}`
+    : startFr
+      ? `À partir du ${startFr}`
+      : 'Toutes périodes';
+  const reportNumber = options.reportNumber || `RM-${todayStr.replace(/-/g, '')}`;
+  const upClient = cleanPdfText((options.clientLabel || 'TOUS LES CLIENTS').toUpperCase());
+
+  // Tri chronologique (plus récent ou plus ancien : chronologique du début à la fin)
+  const sorted = [...(options.interventions || [])].sort((a, b) => {
+    const da = (a.date_intervention || a.created_at || '').slice(0, 10);
+    const db = (b.date_intervention || b.created_at || '').slice(0, 10);
+    return da.localeCompare(db);
+  });
+
+  // ---- En-tête identique au PDF des devis ----
+  drawDocumentBanner(doc, companyName);
+  drawDocumentTitleBlock(doc, {
+    label: 'RAPPORT MAINTENANCE',
+    subject: options.subject ? cleanPdfText(options.subject) : undefined,
+    dateFr,
+    number: reportNumber,
+    clientName: upClient,
+    referenceLine: periodText,
+  });
+
+  // ---- Tableau structuré ----
+  const CX = [10, 35, 88, 148, 175, 200];
+  const HEADS = ['Réf. / Date', 'Site & Équipement', 'Diagnostic & Travaux', 'Technicien', 'Statut'];
+
+  let y = drawDocumentTableHead(doc, 104, HEADS, CX);
+  const rowLimit = 222;
+  const newTablePage = () => {
+    doc.addPage();
+    y = drawDocumentTableHead(doc, 14, HEADS, CX);
+  };
+
+  const siteColW = CX[2] - CX[1] - 4;
+  const workColW = CX[3] - CX[2] - 4;
+  const techColW = CX[4] - CX[3] - 3;
+
+  sorted.forEach((m) => {
+    const refStr = cleanPdfText(m.reference || '—');
+    const rawDate = (m.date_intervention || m.created_at || '').slice(0, 10);
+    const dateItemFr = formatDateFr(rawDate);
+
+    const clientPrefix = m.client_nom ? `${m.client_nom} - ` : '';
+    const siteEquipText = cleanPdfText(`${clientPrefix}${m.site_agence || ''}\n${m.equipement || ''}`.trim()) || '—';
+
+    const obsPart = m.observation ? `Obs: ${m.observation}` : '';
+    const workPart = m.travaux ? `Travaux: ${m.travaux}` : '';
+    const combinedWork = cleanPdfText([obsPart, workPart].filter(Boolean).join('\n')) || '—';
+
+    const siteMeasure = wrapDescription(doc, siteEquipText, siteColW, 8, 3.8, 8, 11);
+    const workMeasure = wrapDescription(doc, combinedWork, workColW, 8, 3.8, 10, 11);
+    const techFit = fitText(doc, m.technicien_assigne || 'Non assigné', techColW, 8, 6.5);
+    const rowH = Math.max(siteMeasure.h, workMeasure.h, 12);
+
+    if (y + rowH > rowLimit) newTablePage();
+
+    // Grille de ligne (traits identiques aux devis)
+    doc.setDrawColor(...DV_TABLE_LINE);
+    doc.setLineWidth(0.35);
+    for (let i = 0; i < CX.length; i++) doc.line(CX[i], y, CX[i], y + rowH);
+    doc.setLineWidth(0.5);
+    doc.line(CX[0], y + rowH, CX[CX.length - 1], y + rowH);
+
+    // Col 0 : Réf. + Date
+    const col0CenterX = (CX[0] + CX[1]) / 2;
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8);
+    doc.setTextColor(...DV_NAVY);
+    const refFit = fitText(doc, refStr, CX[1] - CX[0] - 3, 8, 6.5);
+    doc.text(refFit.text, col0CenterX, y + rowH / 2 - 0.8, { align: 'center' });
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.5);
+    doc.setTextColor(...DV_GRAY);
+    doc.text(dateItemFr || '—', col0CenterX, y + rowH / 2 + 3.2, { align: 'center' });
+
+    // Col 1 : Site & Équipement
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8);
+    doc.setTextColor(...DV_DARK);
+    const siteStartY = y + rowH / 2 - ((siteMeasure.lines.length - 1) * 3.8) / 2 + 1.3;
+    siteMeasure.lines.forEach((dl, i) => doc.text(dl, CX[1] + 2, siteStartY + i * 3.8));
+
+    // Col 2 : Diagnostic & Travaux
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8);
+    doc.setTextColor(...DV_DARK);
+    const workStartY = y + rowH / 2 - ((workMeasure.lines.length - 1) * 3.8) / 2 + 1.3;
+    workMeasure.lines.forEach((dl, i) => doc.text(dl, CX[2] + 2, workStartY + i * 3.8));
+
+    // Col 3 : Technicien
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(techFit.size);
+    doc.setTextColor(...DV_DARK);
+    doc.text(techFit.text, (CX[3] + CX[4]) / 2, y + rowH / 2 + 1.2, { align: 'center' });
+
+    // Col 4 : Statut + Priorité
+    const statusLabel = MAINT_STATUS_LABELS[m.statut] || m.statut;
+    const prioLabel = MAINT_PRIORITY_LABELS[m.priorite] || m.priorite;
+    const col4CenterX = (CX[4] + CX[5]) / 2;
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.5);
+    doc.setTextColor(...DV_NAVY);
+    doc.text(cleanPdfText(statusLabel), col4CenterX, y + rowH / 2 - 0.8, { align: 'center' });
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7);
+    doc.setTextColor(...DV_GRAY);
+    doc.text(cleanPdfText(prioLabel), col4CenterX, y + rowH / 2 + 3.2, { align: 'center' });
+
+    y += rowH;
+  });
+
+  if (sorted.length === 0) {
+    doc.setFont('helvetica', 'italic');
+    doc.setFontSize(8.5);
+    doc.setTextColor(...DV_GRAY);
+    doc.text('Aucune intervention enregistrée sur cette plage de dates.', CX[0] + 3, y + 7);
+    y += 12;
+    doc.setDrawColor(...DV_LINE);
+    doc.setLineWidth(0.25);
+    doc.line(CX[0], y, CX[CX.length - 1], y);
+  }
+
+  // ---- Cartes récapitulatives (design identique aux cartes totaux du devis) ----
+  const totalCount = sorted.length;
+  const resolvedCount = sorted.filter(m => ['CLOTURE', 'TERMINE_A_FACTURER', 'TERMINEE'].includes(m.statut)).length;
+  const inProgressCount = sorted.filter(m => ['NOUVEAU', 'EN_COURS', 'EN_ATTENTE_PIECE', 'EN_ATTENTE'].includes(m.statut)).length;
+  const urgentCount = sorted.filter(m => m.priorite === 'URGENTE' && m.statut !== 'CLOTURE').length;
+  const resolutionRate = totalCount > 0 ? Math.round((resolvedCount / totalCount) * 100) : 0;
+
+  const totRows: Array<{ icon: 'doc' | 'pct' | 'coins' | null; color: [number, number, number]; label: string; value: string; bar: boolean }> = [
+    { icon: 'doc', color: DV_BLUE, label: 'Total interventions :', value: String(totalCount), bar: false },
+    { icon: 'pct', color: DV_PURPLE, label: 'Résolues / Clôturées :', value: `${resolvedCount} (${resolutionRate}%)`, bar: false },
+  ];
+  totRows.push({ icon: null, color: DV_GREEN, label: 'En cours / Attente :', value: String(inProgressCount), bar: true });
+
+  const notesText = cleanPdfText(options.notes || '');
+  const summaryBody = notesText
+    ? notesText
+    : `${resolvedCount} clôturée(s)/terminée(s), ${inProgressCount} en cours ou en attente, ${urgentCount} urgente(s) active(s).`;
+  const summaryLines = doc.splitTextToSize(summaryBody, 64) as string[];
+  const cardH = Math.max(12 + totRows.length * 9, 18 + Math.min(summaryLines.length, 4) * 4.2);
+
+  if (y + cardH + 8 > 232) {
+    doc.addPage();
+    y = 20;
+  }
+  y += 6;
+
+  // Carte gauche : synthèse & observations
+  doc.setFillColor(...DV_BG);
+  doc.roundedRect(10, y, 100, cardH, 2, 2, 'F');
+  dvBadge(doc, 21, y + cardH / 2, 6, DV_GREEN, 'doc');
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(8.5);
+  doc.setTextColor(...DV_NAVY);
+  doc.text(notesText ? 'Observations générales :' : 'Synthèse de la période :', 31, y + 7.5);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8);
+  doc.setTextColor(...DV_DARK);
+  doc.text(summaryLines.slice(0, 4), 31, y + 13);
+  if (options.authorName) {
+    doc.setFont('helvetica', 'italic');
+    doc.setFontSize(7.5);
+    doc.setTextColor(...DV_GRAY);
+    doc.text(cleanPdfText(`Établi par : ${options.authorName}`), 31, y + cardH - 3.5);
+  }
+
+  // Carte droite : indicateurs chiffrés
+  doc.setFillColor(...DV_BG);
+  doc.roundedRect(116, y, 84, cardH, 2, 2, 'F');
+  let try_ = y + 9;
+  totRows.forEach(r => {
+    if (r.bar) {
+      doc.setFillColor(...DV_GREEN);
+      doc.rect(116, try_ - 5.5, 2.5, 9, 'F');
+    }
+    if (r.icon) dvBadge(doc, 125, try_ - 1.5, 3.5, r.color, r.icon);
+    doc.setFont('helvetica', r.bar ? 'bold' : 'normal');
+    doc.setFontSize(r.bar ? 9.5 : 8.5);
+    doc.setTextColor(...DV_NAVY);
+    doc.text(cleanPdfText(r.label), 132, try_);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(r.bar ? 10.5 : 9.5);
+    doc.setTextColor(...DV_NAVY);
+    doc.text(r.value, 196, try_, { align: 'right' });
+    try_ += 9;
+  });
+  y += cardH;
+
+  // ---- Signature & Cachet (identique au PDF des devis) ----
+  const SIG_H = 44;
+  y += 8;
+  if (y + SIG_H > 276) {
+    doc.addPage();
+    y = 20;
+  }
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(10);
+  doc.setTextColor(...DV_NAVY);
+  doc.text(cleanPdfText(`Signature ${companyName}`), 105, y, { align: 'center' });
+  doc.setFont('helvetica', 'italic');
+  doc.setFontSize(9);
+  doc.setTextColor(...DV_GRAY);
+  doc.text('Cachet et signature', 105, y + 6, { align: 'center' });
+  doc.setDrawColor(...DV_GRAY);
+  doc.setLineWidth(0.4);
+  doc.setLineDashPattern([2, 2], 0);
+  doc.roundedRect(50, y + 9, 110, 30, 3, 3, 'S');
+  doc.setLineDashPattern([], 0);
+  const stampSrc = settings.companyStampBase64 || devisPdfAssets.cachet;
+  if (stampSrc) {
+    try {
+      const fmt = stampSrc.includes('image/png') ? 'PNG' : 'JPEG';
+      doc.addImage(stampSrc, fmt, 91, y + 10.3, 28, 27.4);
+    } catch {
+      try { doc.addImage(stampSrc, 'JPEG', 91, y + 10.3, 28, 27.4); } catch { /* sans cachet */ }
+    }
+  }
 
   // ---- Pied de page identique au devis (toutes les pages) ----
   const totalPages = doc.getNumberOfPages();
