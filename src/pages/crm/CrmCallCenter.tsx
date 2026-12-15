@@ -161,6 +161,12 @@ export function CrmCallCenter() {
         };
         await addProspectActivity(activity);
         toast.success('Appel ajouté à l’historique.');
+        // « Enregistrer et programmer un RDV » : enchaîne sur la fiche rendez-vous.
+        if ((event.nativeEvent as SubmitEvent).submitter?.getAttribute('data-next') === 'APPOINTMENT') {
+          openModal(selectedProspect, 'APPOINTMENT');
+          setCallStartedAt(null);
+          return;
+        }
       } else if (mode === 'FOLLOW_UP') {
         const scheduledFollowUp = new Date(`${followUpDate}T${followUpTime}`);
         if (Number.isNaN(scheduledFollowUp.getTime()) || scheduledFollowUp.getTime() <= Date.now()) {
@@ -398,7 +404,6 @@ export function CrmCallCenter() {
           const appointment = activeAppointments
             .filter(item => item.prospectId === prospect.id)
             .sort((a, b) => a.scheduledAt.localeCompare(b.scheduledAt))[0];
-          const isFavorableForAppointment = ['Élevé', 'Très élevé'].includes(prospect.interestLevel);
           return (
             <article key={prospect.id} className="card" style={{ padding: 18 }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'flex-start' }}>
@@ -445,19 +450,20 @@ export function CrmCallCenter() {
                 <button type="button" className="btn btn-secondary" onClick={() => openModal(prospect, 'FOLLOW_UP')} style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}>
                   <Plus size={15} /> Relance
                 </button>
+                {/* Programmer un RDV : toujours disponible, quel que soit le niveau d'intérêt. */}
                 <button
                   type="button"
-                  role="switch"
-                  aria-checked={Boolean(appointment)}
-                  disabled={!isFavorableForAppointment && !appointment}
-                  onClick={() => void cancelAppointment(prospect)}
-                  className={appointment ? 'btn btn-primary' : 'btn btn-secondary'}
-                  style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}
-                  title={!isFavorableForAppointment && !appointment ? 'Le niveau d’intérêt doit être Élevé ou Très élevé.' : undefined}
+                  className="btn"
+                  onClick={() => openModal(prospect, 'APPOINTMENT')}
+                  style={{ display: 'inline-flex', gap: 6, alignItems: 'center', background: '#6D28D9', color: 'white', border: 0 }}
                 >
-                  {appointment ? <PhoneOff size={15} /> : <CalendarPlus size={15} />}
-                  {appointment ? 'Annuler le RDV' : isFavorableForAppointment ? 'Programmer un RDV' : 'Prospect à qualifier'}
+                  <CalendarPlus size={15} /> {appointment ? 'Nouveau RDV' : 'Programmer un RDV'}
                 </button>
+                {appointment && (
+                  <button type="button" className="btn btn-secondary" onClick={() => void cancelAppointment(prospect)} style={{ display: 'inline-flex', gap: 6, alignItems: 'center' }}>
+                    <PhoneOff size={15} /> Annuler le RDV
+                  </button>
+                )}
               </div>
 
               {history.length > 0 && (
@@ -553,6 +559,11 @@ export function CrmCallCenter() {
             </label>
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 16 }}>
               <button type="button" className="btn btn-secondary" onClick={closeModal}>Annuler</button>
+              {mode === 'CALL' && (
+                <button type="submit" data-next="APPOINTMENT" className="btn" disabled={saving} style={{ background: '#6D28D9', color: 'white', border: 0, display: 'inline-flex', gap: 6, alignItems: 'center' }}>
+                  <CalendarPlus size={15} /> Enregistrer et programmer un RDV
+                </button>
+              )}
               <button type="submit" className="btn btn-primary" disabled={saving}>{saving ? 'Enregistrement…' : 'Enregistrer'}</button>
             </div>
           </form>
