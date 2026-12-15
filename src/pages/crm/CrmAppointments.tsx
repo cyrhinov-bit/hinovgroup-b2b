@@ -70,7 +70,7 @@ export function CrmAppointments() {
         </label>
       </div>
 
-      <div style={{ display: 'grid', gap: 12 }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(320px, 1fr))', gap: 14 }}>
         {filteredAppointments.map(appointment => {
           const prospect = prospects.find(item => item.id === appointment.prospectId);
           if (!prospect) return null;
@@ -94,7 +94,10 @@ export function CrmAppointments() {
                   {appointment.status}
                 </span>
               </div>
-              <div style={{ marginTop: 10, fontSize: 13, color: 'var(--color-text-muted)' }}>Planifié par : {plannerName}</div>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 10 }}>
+                <span style={{ borderRadius: 20, padding: '3px 9px', background: '#EDE9FE', color: '#6D28D9', fontSize: 12, fontWeight: 600 }}>Planifié par {plannerName}</span>
+                <span style={{ borderRadius: 20, padding: '3px 9px', background: '#F1F5F9', color: '#334155', fontSize: 12 }}>Intérêt : {prospect.interestLevel}</span>
+              </div>
               <label style={{ display: 'block', marginTop: 12 }}>Compte rendu
                 <textarea
                   className="table-input"
@@ -123,7 +126,7 @@ export function CrmAppointments() {
           );
         })}
         {filteredAppointments.length === 0 && (
-          <div className="card" style={{ padding: 32, textAlign: 'center', color: 'var(--color-text-muted)' }}>
+          <div className="card" style={{ padding: 32, textAlign: 'center', color: 'var(--color-text-muted)', gridColumn: '1 / -1' }}>
             Aucun rendez-vous ne correspond aux filtres.
           </div>
         )}

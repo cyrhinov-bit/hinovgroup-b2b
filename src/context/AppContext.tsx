@@ -407,7 +407,7 @@ export interface Commission {
   status: 'En attente' | 'Validée' | 'Payée' | 'Annulée';
   createdAt: string;
 }
-export interface Prospect { id: string; prospectNumber: string; commercialId: string; serviceId?: string; categoryId?: string; type: 'Entreprise' | 'Particulier'; name: string; company?: string; phone?: string; email?: string; address?: string; city?: string; source?: string; interestLevel: 'Faible' | 'Moyen' | 'Élevé' | 'Très élevé'; budget: number; need?: string; comments?: string; status: 'Nouveau' | 'Premier contact' | 'Besoin identifié' | 'Rendez-vous' | 'Offre en préparation' | 'Négociation' | 'À convertir' | 'Converti' | 'Perdu'; responsibleId?: string; callCenterAssigneeId?: string; convertedClientId?: string; createdAt: string; updatedAt: string; }
+export interface Prospect { id: string; prospectNumber: string; commercialId: string; serviceId?: string; categoryId?: string; type: 'Entreprise' | 'Particulier'; name: string; company?: string; phone?: string; email?: string; address?: string; city?: string; source?: string; interestLevel: 'Faible' | 'Moyen' | 'Élevé' | 'Très élevé'; budget: number; need?: string; comments?: string; status: 'Nouveau' | 'Premier contact' | 'Besoin identifié' | 'Rendez-vous' | 'Offre en préparation' | 'Négociation' | 'À convertir' | 'Converti' | 'Perdu'; responsibleId?: string; callCenterAssigneeId?: string; sentToCallCenterAt?: string; callbackDate?: string; convertedClientId?: string; createdAt: string; updatedAt: string; }
 export interface ProspectActivity { id: string; prospectId: string; type: 'Appel' | 'Email' | 'Visite' | 'Réunion' | 'Démonstration' | 'Compte rendu' | 'Autre'; description?: string; date: string; createdBy?: string; outcome?: string; durationSeconds?: number; }
 export interface ProspectFollowUp { id: string; prospectId: string; date: string; time?: string; priority: 'Basse' | 'Moyenne' | 'Haute' | 'Urgente'; observation?: string; status: 'En attente' | 'Terminée' | 'Annulée'; type?: 'Appel' | 'Relance'; assignedTo?: string; }
 export interface ProspectAppointment { id: string; prospectId: string; scheduledAt: string; durationMinutes: number; assignedTo?: string; createdBy?: string; status: 'Planifié' | 'Effectué' | 'Annulé' | 'Non honoré'; resultNotes?: string; createdAt: string; updatedAt: string; }
@@ -428,7 +428,10 @@ function canUserAccessProspect(user: User | null | undefined, prospect: Prospect
   if (!user) return false;
   if (isProspectOwner(user, prospect)) return true;
   if (!isCrmUserModuleRole(user.role)) return false;
-  return user.crmCallCenterEnabled === true || user.crmAppointmentsEnabled === true;
+  // Le Call Center ne reçoit que les prospects que leur propriétaire lui a transmis.
+  if (user.crmCallCenterEnabled === true && prospect.sentToCallCenterAt) return true;
+  // Module Rendez-vous : le serveur ne renvoie que les prospects ayant un rendez-vous.
+  return user.crmAppointmentsEnabled === true;
 }
 export interface AppSettings { companyName: string; companyLogo: string; companyAddress: string; companySiret: string; companyTva: string; defaultTerms: string; headerLogoBase64?: string; companyStampBase64?: string; defaultValidity?: number; siteUrl?: string; commissionRate?: number; companyCapital?: string; companyPhone?: string; companyEmail?: string; bankIban?: string; }
 
@@ -1622,6 +1625,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
             source: p.source, interestLevel: p.interest_level, budget: p.budget, need: p.need, comments: p.comments,
             status: p.status, responsibleId: p.responsible_id,
             callCenterAssigneeId: p.call_center_assignee_id || undefined,
+            sentToCallCenterAt: p.sent_to_call_center_at || undefined,
+            callbackDate: p.callback_date || undefined,
             convertedClientId: p.converted_client_id || undefined,
             createdAt: p.created_at, updatedAt: p.updated_at
           }));

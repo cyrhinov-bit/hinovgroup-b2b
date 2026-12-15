@@ -2137,6 +2137,8 @@ async function processSyncQueueInner(): Promise<void> {
             status: action.payload.status,
             responsible_id: isUuid(action.payload.responsibleId) ? action.payload.responsibleId : null,
             call_center_assignee_id: isUuid(action.payload.callCenterAssigneeId) ? action.payload.callCenterAssigneeId : null,
+            sent_to_call_center_at: action.payload.sentToCallCenterAt || null,
+            callback_date: action.payload.callbackDate || null,
             converted_client_id: isUuid(action.payload.convertedClientId) ? action.payload.convertedClientId : null
           };
           let { error } = await supabase.from('prospects').upsert([prospectRow], { onConflict: 'id' });
@@ -2174,6 +2176,8 @@ async function processSyncQueueInner(): Promise<void> {
           if ('serviceId' in updateData) mappedData.service_id = isUuid(updateData.serviceId) ? updateData.serviceId : null;
           if ('responsibleId' in updateData) mappedData.responsible_id = isUuid(updateData.responsibleId) ? updateData.responsibleId : null;
           if ('callCenterAssigneeId' in updateData) mappedData.call_center_assignee_id = isUuid(updateData.callCenterAssigneeId) ? updateData.callCenterAssigneeId : null;
+          if ('sentToCallCenterAt' in updateData) mappedData.sent_to_call_center_at = updateData.sentToCallCenterAt || null;
+          if ('callbackDate' in updateData) mappedData.callback_date = updateData.callbackDate || null;
           if (updateData.convertedClientId !== undefined) mappedData.converted_client_id = isUuid(updateData.convertedClientId) ? updateData.convertedClientId : null;
           if (updateData.updated_at !== undefined) mappedData.updated_at = updateData.updated_at;
           const { error, data: affectedRows } = await supabase.from('prospects').update(mappedData).eq('id', id).select('id');

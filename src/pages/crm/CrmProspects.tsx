@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Pencil, Plus, Search, Trash2, UserRoundCheck } from 'lucide-react';
+import { CalendarClock, Headset, Mail, MapPin, Pencil, Phone, Plus, Search, Trash2, UserRoundCheck } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { v4 as uuidv4 } from 'uuid';
 import { useAuth } from '../../context/AuthContext';
@@ -15,15 +15,24 @@ const emptyDraft = (): ProspectDraft => ({
   email: '',
   address: '',
   city: '',
-  source: '',
   interestLevel: 'Moyen',
   budget: 0,
+  callbackDate: '',
   need: '',
   comments: '',
   status: 'Nouveau',
   responsibleId: '',
   callCenterAssigneeId: '',
 });
+
+const badgeStyle: React.CSSProperties = { borderRadius: 999, padding: '3px 9px', fontSize: 12, fontWeight: 600, whiteSpace: 'nowrap' };
+const interestColors: Record<string, React.CSSProperties> = {
+  Faible: { background: '#F1F5F9', color: '#475569' },
+  Moyen: { background: '#EFF6FF', color: '#1D4ED8' },
+  'Élevé': { background: '#FFF7ED', color: '#C2410C' },
+  'Très élevé': { background: '#FEF2F2', color: '#B91C1C' },
+};
+const formatDay = (value: string) => new Date(`${value}T00:00:00`).toLocaleDateString('fr-FR');
 
 const prospectStatuses: Prospect['status'][] = [
   'Nouveau', 'Premier contact', 'Besoin identifié', 'Rendez-vous',
@@ -39,6 +48,7 @@ export function CrmProspects() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draft, setDraft] = useState<ProspectDraft>(emptyDraft);
   const [convertingId, setConvertingId] = useState<string | null>(null);
+  const [sendingId, setSendingId] = useState<string | null>(null);
 
   const filteredProspects = useMemo(() => {
     const normalizedQuery = query.trim().toLowerCase();
@@ -82,6 +92,8 @@ export function CrmProspects() {
       status: prospect.status,
       responsibleId: prospect.responsibleId,
       callCenterAssigneeId: prospect.callCenterAssigneeId,
+      sentToCallCenterAt: prospect.sentToCallCenterAt,
+      callbackDate: prospect.callbackDate || '',
       convertedClientId: prospect.convertedClientId,
     });
     setEditingId(prospect.id);
@@ -111,6 +123,9 @@ export function CrmProspects() {
         : (draft.responsibleId || currentUser?.id || undefined),
       serviceId: existing ? existing.serviceId : (currentUser?.serviceId || undefined),
       callCenterAssigneeId: existing?.callCenterAssigneeId || undefined,
+      // La transmission au Call Center se fait uniquement par le bouton dédié.
+      sentToCallCenterAt: existing?.sentToCallCenterAt || undefined,
+      callbackDate: draft.callbackDate || undefined,
       createdAt: existing?.createdAt || now,
       updatedAt: now,
     };
@@ -123,6 +138,22 @@ export function CrmProspects() {
     } catch (error) {
       console.error('Erreur enregistrement prospect:', error);
       toast.error('Impossible d’enregistrer le prospect.');
+    }
+  };
+
+  const handleToggleCallCenter = async (prospect: Prospect) => {
+    if (sendingId) return;
+    const send = !prospect.sentToCallCenterAt;
+    if (!send && !window.confirm(`Retirer ${prospect.name} du Call Center ?`)) return;
+    setSendingId(prospect.id);
+    try {
+      await updateProspect(prospect.id, { sentToCallCenterAt: send ? new Date().toISOString() : undefined });
+      toast.success(send ? 'Prospect transmis au Call Center.' : 'Prospect retiré du Call Center.');
+    } catch (error) {
+      console.error('Erreur transmission Call Center:', error);
+      toast.error('Impossible de mettre à jour la transmission au Call Center.');
+    } finally {
+      setSendingId(null);
     }
   };
 
@@ -208,9 +239,6 @@ export function CrmProspects() {
             <label>Ville
               <input className="table-input" value={draft.city || ''} onChange={event => setDraft({ ...draft, city: event.target.value })} />
             </label>
-            <label>Source
-              <input className="table-input" placeholder="Recommandation, salon…" value={draft.source || ''} onChange={event => setDraft({ ...draft, source: event.target.value })} />
-            </label>
             <label>Niveau d’intérêt
               <select className="table-input" value={draft.interestLevel} onChange={event => setDraft({ ...draft, interestLevel: event.target.value as Prospect['interestLevel'] })}>
                 {['Faible', 'Moyen', 'Élevé', 'Très élevé'].map(value => <option key={value} value={value}>{value}</option>)}
@@ -221,8 +249,8 @@ export function CrmProspects() {
                 {prospectStatuses.filter(status => status !== 'Converti').map(status => <option key={status} value={status}>{status}</option>)}
               </select>
             </label>
-            <label>Budget estimé
-              <input className="table-input" type="number" min="0" value={draft.budget || 0} onChange={event => setDraft({ ...draft, budget: Number(event.target.value) || 0 })} />
+            <label>Date de rappel
+              <input className="table-input" type="date" value={draft.callbackDate || ''} onChange={event => setDraft({ ...draft, callbackDate: event.target.value })} />
             </label>
             <label>Besoin identifié
               <input className="table-input" value={draft.need || ''} onChange={event => setDraft({ ...draft, need: event.target.value })} />
@@ -238,49 +266,87 @@ export function CrmProspects() {
         </form>
       )}
 
-      <div className="card" style={{ padding: 0, overflow: 'hidden' }}>
-        <div style={{ padding: '14px 18px', borderBottom: '1px solid var(--color-border)', fontWeight: 700 }}>
-          {filteredProspects.length} prospect{filteredProspects.length === 1 ? '' : 's'}
-        </div>
-        <div className="table-responsive">
-          <table className="data-table">
-            <thead><tr><th>Prospect</th><th>Contact</th><th>Intérêt</th><th>Statut</th><th>Conversion</th><th>Actions</th></tr></thead>
-            <tbody>
-              {filteredProspects.map(prospect => (
-                <tr key={prospect.id}>
-                  <td><strong>{prospect.name}</strong><div style={{ color: 'var(--color-text-muted)', fontSize: 12 }}>{prospect.prospectNumber}{prospect.company ? ` · ${prospect.company}` : ''}</div></td>
-                  <td>{prospect.phone || '—'}<div style={{ color: 'var(--color-text-muted)', fontSize: 12 }}>{prospect.email || ''}</div></td>
-                  <td>{prospect.interestLevel}</td>
-                  <td>{prospect.status}</td>
-                  <td>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={prospect.status === 'Converti'}
-                      disabled={prospect.status === 'Converti' || convertingId === prospect.id}
-                      onClick={() => void handleConvert(prospect)}
-                      title={prospect.status === 'Converti' ? 'Converti en client' : 'Convertir en client'}
-                      style={{
-                        border: 0, borderRadius: 16, padding: '4px 10px', cursor: prospect.status === 'Converti' ? 'default' : 'pointer',
-                        color: 'white', background: prospect.status === 'Converti' ? '#059669' : '#64748B',
-                        display: 'inline-flex', alignItems: 'center', gap: 6, whiteSpace: 'nowrap',
-                      }}
-                    >
-                      <UserRoundCheck size={15} />{prospect.status === 'Converti' ? 'Client créé' : 'Convertir'}
-                    </button>
-                  </td>
-                  <td>
-                    <div style={{ display: 'flex', gap: 6 }}>
-                      <button type="button" className="btn btn-secondary" aria-label="Modifier" disabled={prospect.status === 'Converti'} onClick={() => openEditForm(prospect)}><Pencil size={15} /></button>
-                      <button type="button" className="btn btn-secondary" aria-label="Supprimer" disabled={prospect.status === 'Converti'} onClick={() => void handleDelete(prospect)}><Trash2 size={15} /></button>
-                    </div>
-                  </td>
-                </tr>
-              ))}
-              {filteredProspects.length === 0 && <tr><td colSpan={6} style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-muted)' }}>Aucun prospect trouvé.</td></tr>}
-            </tbody>
-          </table>
-        </div>
+      <div style={{ fontWeight: 700, margin: '4px 2px 12px' }}>
+        {filteredProspects.length} prospect{filteredProspects.length === 1 ? '' : 's'}
+      </div>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))', gap: 14 }}>
+        {filteredProspects.map(prospect => {
+          const isConverted = prospect.status === 'Converti';
+          const isSent = Boolean(prospect.sentToCallCenterAt);
+          const interestStyle = interestColors[prospect.interestLevel] || interestColors.Moyen;
+          return (
+            <article key={prospect.id} className="card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, alignItems: 'flex-start' }}>
+                <div style={{ minWidth: 0 }}>
+                  <strong style={{ fontSize: 16 }}>{prospect.name}</strong>
+                  <div style={{ color: 'var(--color-text-muted)', fontSize: 12 }}>
+                    {prospect.prospectNumber}{prospect.company ? ` · ${prospect.company}` : ''}
+                  </div>
+                </div>
+                <span style={{ ...badgeStyle, background: isConverted ? '#ECFDF5' : '#F1F5F9', color: isConverted ? '#047857' : '#334155' }}>
+                  {prospect.status}
+                </span>
+              </div>
+
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                <span style={{ ...badgeStyle, ...interestStyle }}>Intérêt : {prospect.interestLevel}</span>
+                <span style={{ ...badgeStyle, background: '#F8FAFC', color: '#475569' }}>{prospect.type}</span>
+                {isSent && !isConverted && (
+                  <span style={{ ...badgeStyle, background: '#EDE9FE', color: '#6D28D9', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                    <Headset size={12} /> Au Call Center
+                  </span>
+                )}
+                {prospect.callbackDate && (
+                  <span style={{ ...badgeStyle, background: '#FEF3C7', color: '#B45309', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                    <CalendarClock size={12} /> Rappel le {formatDay(prospect.callbackDate)}
+                  </span>
+                )}
+              </div>
+
+              <div style={{ fontSize: 14, display: 'grid', gap: 4 }}>
+                {prospect.phone
+                  ? <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}><Phone size={14} />{prospect.phone}</span>
+                  : <span style={{ color: 'var(--color-text-muted)' }}>Aucun téléphone</span>}
+                {prospect.email && <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}><Mail size={14} />{prospect.email}</span>}
+                {prospect.city && <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, color: 'var(--color-text-muted)' }}><MapPin size={14} />{prospect.city}</span>}
+                {prospect.need && <span style={{ color: 'var(--color-text-muted)' }}>Besoin : {prospect.need}</span>}
+              </div>
+
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', borderTop: '1px solid var(--color-border)', paddingTop: 10, marginTop: 'auto' }}>
+                {!isConverted && (
+                  <button
+                    type="button"
+                    className={isSent ? 'btn btn-secondary' : 'btn btn-primary'}
+                    disabled={sendingId === prospect.id}
+                    onClick={() => void handleToggleCallCenter(prospect)}
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
+                  >
+                    <Headset size={15} />{isSent ? 'Retirer du Call Center' : 'Affecter au Call Center'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={isConverted || convertingId === prospect.id}
+                  onClick={() => void handleConvert(prospect)}
+                  title={isConverted ? 'Converti en client' : 'Convertir en client'}
+                  className="btn"
+                  style={{
+                    color: 'white', background: isConverted ? '#059669' : '#64748B', border: 0,
+                    display: 'inline-flex', alignItems: 'center', gap: 6, whiteSpace: 'nowrap',
+                  }}
+                >
+                  <UserRoundCheck size={15} />{isConverted ? 'Client créé' : 'Convertir'}
+                </button>
+                <span style={{ flex: 1 }} />
+                <button type="button" className="btn btn-secondary" aria-label="Modifier" disabled={isConverted} onClick={() => openEditForm(prospect)}><Pencil size={15} /></button>
+                <button type="button" className="btn btn-secondary" aria-label="Supprimer" disabled={isConverted} onClick={() => void handleDelete(prospect)}><Trash2 size={15} /></button>
+              </div>
+            </article>
+          );
+        })}
+        {filteredProspects.length === 0 && (
+          <div className="card" style={{ padding: 32, textAlign: 'center', color: 'var(--color-text-muted)', gridColumn: '1 / -1' }}>Aucun prospect trouvé.</div>
+        )}
       </div>
     </div>
   );

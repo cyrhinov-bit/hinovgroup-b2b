@@ -96,9 +96,9 @@ export class WindowManager {
 
     // Sécurisation de la navigation : liens externes ouverts dans le navigateur par défaut
     this.mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-      if (url.startsWith('http://') || url.startsWith('https://') || url.startsWith('mailto:')) {
+      if (url.startsWith('http://') || url.startsWith('https://') || url.startsWith('mailto:') || url.startsWith('tel:')) {
         const parsedUrl = new URL(url);
-        if (parsedUrl.protocol === 'https:' || parsedUrl.protocol === 'http:' || parsedUrl.protocol === 'mailto:') {
+        if (parsedUrl.protocol === 'https:' || parsedUrl.protocol === 'http:' || parsedUrl.protocol === 'mailto:' || parsedUrl.protocol === 'tel:') {
           void shell.openExternal(parsedUrl.toString());
         }
       }
@@ -110,7 +110,7 @@ export class WindowManager {
       if (!isLocal) {
         event.preventDefault();
         const parsedUrl = new URL(url);
-        if (parsedUrl.protocol === 'https:' || parsedUrl.protocol === 'http:' || parsedUrl.protocol === 'mailto:') {
+        if (parsedUrl.protocol === 'https:' || parsedUrl.protocol === 'http:' || parsedUrl.protocol === 'mailto:' || parsedUrl.protocol === 'tel:') {
           void shell.openExternal(parsedUrl.toString());
         }
       }
