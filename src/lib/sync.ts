@@ -428,6 +428,20 @@ export async function syncPosTransactionToServer(txData: any): Promise<{ ok: boo
   });
   if (!error) return { ok: true, neutralized };
   throwIfTransient(error);
+
+  // Rejeu sous un compte sans droits caisse : si la vente est déjà complète sur
+  // le serveur (synchronisée par le caissier), l'action est simplement soldée.
+  if (error.code === '42501' || /Accès POS refusé/i.test(error.message || '')) {
+    const { data: serverTx } = await supabase.from('pos_transactions').select('id').eq('id', p_transaction.id).maybeSingle();
+    if (serverTx) {
+      const { count } = await supabase.from('pos_transaction_lines').select('id', { count: 'exact', head: true }).eq('transaction_id', p_transaction.id);
+      if ((count ?? 0) >= p_lines.length) {
+        console.info('[Sync] Vente déjà présente sur le serveur, rejeu soldé :', p_transaction.transaction_number);
+        return { ok: true, neutralized };
+      }
+    }
+    return { ok: false, neutralized };
+  }
   console.warn('[Sync] RPC process_pos_transaction échoué, repli sur insertion directe :', error.message);
 
   // Repli. Si l'entête existe déjà (rejeu), on ne la réécrit pas (un statut
@@ -1409,6 +1423,31 @@ const isSyncWarning = (e: any): boolean =>
   !!e?.warning || String(e?.action?.id || '').startsWith('warn-') || !!e?.action?.payload?.droppedFlags;
 
 // Vider la file d'attente
+// ─── Actions d'un autre profil ────────────────────────────────────────────────
+// La file et les erreurs sont stockées par appareil, pas par compte : des ventes
+// enregistrées par un caissier restent dans le navigateur et sont rejouées sous
+// le compte connecté ensuite. Un compte CRM sans droits caisse se voyait alors
+// refuser ces actions (« Accès POS refusé », 42501) → erreurs de synchronisation
+// en boucle, alors que les ventes étaient souvent déjà sur le serveur.
+const isPosActionType = (type: string) => type.includes('_POS_');
+let posOperateCache: { at: number; userId: string | null; allowed: boolean | null } | null = null;
+async function currentUserCanOperatePos(): Promise<boolean | null> {
+  try {
+    const { data: sessionData } = await supabase.auth.getSession();
+    const userId = sessionData?.session?.user?.id ?? null;
+    if (!userId) return null;
+    if (posOperateCache && posOperateCache.userId === userId && Date.now() - posOperateCache.at < 5 * 60_000) {
+      return posOperateCache.allowed;
+    }
+    const { data, error } = await supabase.rpc('pos_user_can_operate');
+    const allowed = error ? null : data === true;
+    posOperateCache = { at: Date.now(), userId, allowed };
+    return allowed;
+  } catch {
+    return null;
+  }
+}
+
 export const processSyncQueue = async (): Promise<boolean> => {
   const r = await runExclusive(() => processSyncQueueInner());
   return r.ran;
@@ -4241,6 +4280,13 @@ async function processSyncQueueInner(): Promise<void> {
       if (success) {
         processedIds.add(action.id);
       } else {
+        // Action caisse refusée parce que le compte connecté n'a pas les droits
+        // caisse : elle reste en file (rejouée dès qu'un compte caisse se connecte
+        // sur cet appareil) au lieu d'être classée en erreur.
+        if (isPosActionType(action.type) && (await currentUserCanOperatePos()) === false) {
+          console.warn(`[Sync] ${action.type} conservée en file : le compte connecté n'a pas les droits caisse.`);
+          continue;
+        }
         processedIds.add(action.id);
 
         // Ne jamais enregistrer en erreur ni notifier les actions des services retirés
