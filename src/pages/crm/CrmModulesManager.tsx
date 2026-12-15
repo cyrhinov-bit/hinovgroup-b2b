@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { useAppContext } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import type { User } from '../../context/AppContext';
-import { isCrmModuleAvailable, isCrmUserGrantModule, type CrmModuleKey } from '../../config/crmModuleAccess';
+import { canGrantCrmUserModules, isCrmModuleAvailable, isCrmUserGrantModule, type CrmModuleKey } from '../../config/crmModuleAccess';
 import CrmMenuOrganizer from './CrmMenuOrganizer';
 import { 
   Shield, 
@@ -173,7 +173,7 @@ export default function CrmModulesManager() {
   const isAdmin = ['Directeur', 'Directeur adjoint', 'SuperAdmin'].includes(currentUser?.role || '');
   const canManageModule = (moduleKey: ModuleDef['key'], targetRole: string) =>
     isCrmModuleAvailable(moduleKey, targetRole)
-    && (!isCrmUserGrantModule(moduleKey) || currentUser?.role === 'SuperAdmin');
+    && (!isCrmUserGrantModule(moduleKey) || canGrantCrmUserModules(currentUser?.role));
 
   if (!isAdmin) {
     return (

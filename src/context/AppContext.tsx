@@ -4832,7 +4832,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (navigator.onLine) {
         const { id: _, ...fieldsToUpdate } = payload;
         const { error: directErr } = await supabase.from('profiles').update(fieldsToUpdate).eq('id', id);
-        if (directErr) console.error('Erreur direct profile update (rejeu via file) :', directErr.message);
+        if (directErr) {
+          console.error('Erreur direct profile update (rejeu via file) :', directErr.message);
+          // Refus de droits (42501) : le signaler au lieu de laisser croire que
+          // l'activation est enregistrée (elle n'existerait que sur cet appareil).
+          if ((directErr as any).code === '42501' || /refus/i.test(directErr.message || '')) {
+            toast.error(`Modification non enregistrée sur le serveur : ${directErr.message}`);
+          }
+        }
       }
     } catch (e) {
       console.warn('Erreur direct profile update:', e);

@@ -5,7 +5,7 @@ import { useAppContext } from '../context/AppContext';
 import { useConfirm } from '../components/ConfirmModal';
 import { useAuth } from '../context/AuthContext';
 import type { User } from '../context/AppContext';
-import { isCrmUserModuleRole } from '../config/crmModuleAccess';
+import { canGrantCrmUserModules, isCrmUserModuleRole } from '../config/crmModuleAccess';
 
 export function Utilisateurs() {
   const { users: rawUsers, services, addUser, updateUser, toggleUserStatus, deleteUser } = useAppContext();
@@ -80,7 +80,7 @@ export function Utilisateurs() {
             // Factures Fournisseurs : actif par défaut pour la Direction uniquement
             crmSupFacturesEnabled: ['Directeur', 'Directeur adjoint', 'SuperAdmin'].includes(newUser.role)
           }),
-      ...(currentUser?.role === 'SuperAdmin' ? {
+      ...(canGrantCrmUserModules(currentUser?.role) ? {
         crmProspectsEnabled: ['Commercial', 'Responsable'].includes(newUser.role) && newUser.crmProspectsEnabled,
         crmCallCenterEnabled: isCrmUserModuleRole(newUser.role) && newUser.crmCallCenterEnabled,
         crmAppointmentsEnabled: isCrmUserModuleRole(newUser.role) && newUser.crmAppointmentsEnabled,
@@ -150,7 +150,7 @@ export function Utilisateurs() {
       role: editForm.role,
       posRole: editForm.posRole ? (editForm.posRole as User['posRole']) : null,
       serviceId: editForm.serviceId,
-      ...(currentUser?.role === 'SuperAdmin' ? {
+      ...(canGrantCrmUserModules(currentUser?.role) ? {
         crmProspectsEnabled: ['Commercial', 'Responsable'].includes(editForm.role) && editForm.crmProspectsEnabled,
         crmCallCenterEnabled: isCrmUserModuleRole(editForm.role) && editForm.crmCallCenterEnabled,
         crmAppointmentsEnabled: isCrmUserModuleRole(editForm.role) && editForm.crmAppointmentsEnabled,
@@ -262,7 +262,7 @@ export function Utilisateurs() {
               </select>
             </div>
 
-            {currentUser?.role === 'SuperAdmin' && (
+            {canGrantCrmUserModules(currentUser?.role) && (
               <fieldset style={{ gridColumn: '1 / -1', border: '1px solid var(--color-border)', borderRadius: 8, padding: 16 }}>
                 <legend style={{ padding: '0 8px', fontWeight: 600 }}>Accès aux modules CRM</legend>
                 <p style={{ color: 'var(--color-text-muted)', fontSize: '0.85rem', marginTop: 0 }}>
@@ -366,14 +366,14 @@ export function Utilisateurs() {
             <fieldset style={{ gridColumn: '1 / -1', border: '1px solid var(--color-border)', borderRadius: 8, padding: 16 }}>
               <legend style={{ padding: '0 8px', fontWeight: 600 }}>Accès aux modules CRM</legend>
               <p style={{ color: 'var(--color-text-muted)', fontSize: '0.85rem', marginTop: 0 }}>
-                Seul le SuperAdmin peut modifier ces activations. Call Center et Rendez-vous sont des modules indépendants du rôle.
+                Seule la Direction peut modifier ces activations. Call Center et Rendez-vous sont des modules indépendants du rôle.
               </p>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: '16px' }}>
                 <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
                   <input
                     type="checkbox"
                     checked={editForm.crmProspectsEnabled}
-                    disabled={currentUser?.role !== 'SuperAdmin' || !['Commercial', 'Responsable'].includes(editForm.role)}
+                    disabled={!canGrantCrmUserModules(currentUser?.role) || !['Commercial', 'Responsable'].includes(editForm.role)}
                     onChange={e => setEditForm({ ...editForm, crmProspectsEnabled: e.target.checked })}
                   />
                   Prospects
@@ -382,7 +382,7 @@ export function Utilisateurs() {
                   <input
                     type="checkbox"
                     checked={editForm.crmCallCenterEnabled}
-                    disabled={currentUser?.role !== 'SuperAdmin' || !isCrmUserModuleRole(editForm.role)}
+                    disabled={!canGrantCrmUserModules(currentUser?.role) || !isCrmUserModuleRole(editForm.role)}
                     onChange={e => setEditForm({ ...editForm, crmCallCenterEnabled: e.target.checked })}
                   />
                   Call Center
@@ -391,7 +391,7 @@ export function Utilisateurs() {
                   <input
                     type="checkbox"
                     checked={editForm.crmAppointmentsEnabled}
-                    disabled={currentUser?.role !== 'SuperAdmin' || !isCrmUserModuleRole(editForm.role)}
+                    disabled={!canGrantCrmUserModules(currentUser?.role) || !isCrmUserModuleRole(editForm.role)}
                     onChange={e => setEditForm({ ...editForm, crmAppointmentsEnabled: e.target.checked })}
                   />
                   Rendez-vous

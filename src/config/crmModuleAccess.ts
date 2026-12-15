@@ -51,6 +51,13 @@ export const CRM_USER_GRANT_MODULES = [
 ] as const;
 export type CrmUserGrantModuleKey = typeof CRM_USER_GRANT_MODULES[number];
 
+// Qui peut attribuer Prospects / Call Center / Rendez-vous : la Direction
+// (aligné sur le trigger serveur prevent_non_superadmin_crm_module_grants).
+export const CRM_USER_GRANT_MANAGER_ROLES = ['SuperAdmin', 'Directeur', 'Directeur adjoint'] as const;
+export function canGrantCrmUserModules(role?: string | null): boolean {
+  return CRM_USER_GRANT_MANAGER_ROLES.some(allowed => allowed === role);
+}
+
 export function isCrmUserGrantModule(moduleKey: string): moduleKey is CrmUserGrantModuleKey {
   return CRM_USER_GRANT_MODULES.some(key => key === moduleKey);
 }
