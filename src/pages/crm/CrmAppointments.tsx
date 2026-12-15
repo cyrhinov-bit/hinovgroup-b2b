@@ -85,7 +85,6 @@ export function CrmAppointments() {
                   <div style={{ display: 'flex', gap: 7, alignItems: 'center', marginTop: 10 }}>
                     <CalendarClock size={16} color="var(--color-primary)" />
                     <strong>{new Date(appointment.scheduledAt).toLocaleString('fr-FR', { dateStyle: 'medium', timeStyle: 'short' })}</strong>
-                    <span style={{ color: 'var(--color-text-muted)' }}>· {appointment.durationMinutes} min</span>
                   </div>
                   {(appointment.location || prospect.city) && (
                     <div style={{ display: 'flex', gap: 7, alignItems: 'center', marginTop: 5, fontWeight: appointment.location ? 600 : 400, color: appointment.location ? 'inherit' : 'var(--color-text-muted)' }}>

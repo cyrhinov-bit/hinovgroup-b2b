@@ -62,7 +62,6 @@ export function CrmCallCenter() {
   const [followUpTime, setFollowUpTime] = useState('09:00');
   const [priority, setPriority] = useState<ProspectFollowUp['priority']>('Moyenne');
   const [appointmentDate, setAppointmentDate] = useState(() => localDateTimeValue(new Date(Date.now() + 60 * 60 * 1000)));
-  const [appointmentDuration, setAppointmentDuration] = useState(30);
   const [appointmentLocation, setAppointmentLocation] = useState('');
   const [saving, setSaving] = useState(false);
   const [view, setView] = useState<View>('PROSPECTS');
@@ -114,7 +113,6 @@ export function CrmCallCenter() {
     setFollowUpDate(new Date().toISOString().slice(0, 10));
     setFollowUpTime('09:00');
     setAppointmentDate(localDateTimeValue(new Date(Date.now() + 60 * 60 * 1000)));
-    setAppointmentDuration(30);
     // Lieu proposé par défaut : l'adresse connue du prospect.
     setAppointmentLocation([prospect.address, prospect.city].filter(Boolean).join(', '));
   };
@@ -199,15 +197,12 @@ export function CrmCallCenter() {
           toast.error('Indiquez le lieu du rendez-vous.');
           return;
         }
-        if (!Number.isInteger(appointmentDuration) || appointmentDuration < 5 || appointmentDuration > 480) {
-          toast.error('La durée doit être comprise entre 5 et 480 minutes.');
-          return;
-        }
         await addCrmAppointment({
           id: uuidv4(),
           prospectId: selectedProspect.id,
           scheduledAt: scheduledAt.toISOString(),
-          durationMinutes: appointmentDuration,
+          // Durée non saisie : valeur par défaut exigée par la base.
+          durationMinutes: 30,
           location: appointmentLocation.trim(),
           // Aucun utilisateur choisi : le RDV est transmis au module Rendez-vous,
           // visible par tous ceux qui y ont accès.
@@ -561,9 +556,6 @@ export function CrmCallCenter() {
                 </label>
                 <label style={{ gridColumn: '1 / -1' }}>Lieu du rendez-vous *
                   <input className="table-input" required value={appointmentLocation} onChange={event => setAppointmentLocation(event.target.value)} placeholder="Adresse, bureau, visioconférence…" />
-                </label>
-                <label>Durée (minutes)
-                  <input className="table-input" type="number" min="5" max="480" step="5" required value={appointmentDuration} onChange={event => setAppointmentDuration(Number(event.target.value))} />
                 </label>
               </div>
             )}
