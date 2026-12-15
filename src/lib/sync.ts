@@ -955,6 +955,33 @@ const checkResult = (error: any): boolean => {
   return false;
 };
 
+// Un UPDATE/DELETE refusé par la RLS ne renvoie PAS d'erreur : il touche 0 ligne.
+// Sans ce contrôle, l'action quittait la file comme « réussie » alors que le
+// serveur n'avait pas changé (divergence silencieuse local/serveur).
+// - lignes touchées > 0            → succès
+// - 0 ligne et la ligne existe     → refus (droits) : échec visible, page Erreurs
+// - 0 ligne et la ligne est absente → déjà supprimée ailleurs : succès (idempotent)
+const ensureRowsAffected = async (
+  table: string,
+  id: string,
+  rows: any[] | null | undefined,
+  op: 'update' | 'delete'
+): Promise<boolean> => {
+  if (Array.isArray(rows) && rows.length > 0) return true;
+  if (!id) return true;
+  const { data, error } = await supabase.from(table).select('id').eq('id', id).maybeSingle();
+  if (error) {
+    if (isNetworkOrTransientError(error)) throw new Error(`[NetworkError] ${error.message}`);
+    return true;
+  }
+  if (data) {
+    console.error(`[Sync] ${op === 'update' ? 'Modification' : 'Suppression'} refusée par le serveur (droits insuffisants) : ${table} ${id}`);
+    return false;
+  }
+  if (op === 'update') console.warn(`[Sync] ${table} ${id} absent du serveur (supprimé ailleurs) : modification ignorée`);
+  return true;
+};
+
 // ─── Helpers génériques modules CRM (tiers, commerciaux, prestations, caisse,
 // commissions, stocks, maintenance) ──────────────────────────────────────────
 // Les colonnes FK sont en UUID côté Supabase : toute valeur non-UUID (id local,
@@ -999,7 +1026,7 @@ const syncCrmUpsert = async (table: string, row: any, uuidFields: string[], tag:
 const syncCrmUpdate = async (table: string, id: string, updates: any, uuidFields: string[], tag: string, repair?: UniqueFieldRepair): Promise<boolean> => {
   const clean = sanitizeCrmUuids(updates, uuidFields);
   delete clean.id;
-  let { error } = await supabase.from(table).update(clean).eq('id', id);
+  let { error, data: affectedRows } = await supabase.from(table).update(clean).eq('id', id).select('id');
   if (error && isForeignKeyError(error)) {
     // Idem upsert : pas de nullification silencieuse, echec visible + rejeu.
     console.warn(`[Sync] ${tag} violation FK, rejeu differe (relations conservees)`);
@@ -1007,20 +1034,21 @@ const syncCrmUpdate = async (table: string, id: string, updates: any, uuidFields
   if (error && repair && isUniqueViolationError(error) && clean[repair.field]) {
     console.warn(`[Sync] ${tag} reference en doublon, regeneration et rejeu`);
     const candidate = { ...clean, [repair.field]: withUniqueRepairSuffix(clean[repair.field]) };
-    const r2 = await supabase.from(table).update(candidate).eq('id', id);
+    const r2 = await supabase.from(table).update(candidate).eq('id', id).select('id');
     error = r2.error;
+    affectedRows = r2.data;
     if (!error) {
       await backfillLocalUniqueField(repair.storeKey, id, repair.field, candidate[repair.field]);
     }
   }
   if (error) console.error(`[Sync] ${tag} échoué :`, error.message);
-  return checkResult(error);
+  return checkResult(error) && await ensureRowsAffected(table, id, affectedRows, 'update');
 };
 
 const syncCrmDelete = async (table: string, id: string, tag: string): Promise<boolean> => {
-  const { error } = await supabase.from(table).delete().eq('id', id);
+  const { error, data: affectedRows } = await supabase.from(table).delete().eq('id', id).select('id');
   if (error) console.error(`[Sync] ${tag} échoué :`, error.message);
-  return checkResult(error);
+  return checkResult(error) && await ensureRowsAffected(table, id, affectedRows, 'delete');
 };
 
 // Ordre de priorité topologique pour respecter les dépendances de clés étrangères
@@ -1503,14 +1531,14 @@ async function processSyncQueueInner(): Promise<void> {
           if (data.status !== undefined) mappedData.status = data.status;
           if (data.serviceId !== undefined) mappedData.service_id = data.serviceId || null;
           if (data.commercialId !== undefined) mappedData.commercial_id = data.commercialId;
-          const { error } = await supabase.from('clients').update(mappedData).eq('id', id);
+          const { error, data: affectedRows } = await supabase.from('clients').update(mappedData).eq('id', id).select('id');
           if (error) console.error('[Sync] UPDATE_CLIENT échoué :', error.message);
-          success = checkResult(error);
+          success = checkResult(error) && await ensureRowsAffected('clients', id, affectedRows, 'update');
           break;
         }
         case 'DELETE_CLIENT': {
-          const { error } = await supabase.from('clients').delete().eq('id', action.payload.id);
-          success = checkResult(error);
+          const { error, data: affectedRows } = await supabase.from('clients').delete().eq('id', action.payload.id).select('id');
+          success = checkResult(error) && await ensureRowsAffected('clients', action.payload.id, affectedRows, 'delete');
           break;
         }
         case 'INSERT_FACTURE_PAIEMENT': {
@@ -1580,15 +1608,15 @@ async function processSyncQueueInner(): Promise<void> {
           if (cData.description !== undefined) mappedCout.description = cData.description;
           if (cData.status !== undefined) mappedCout.status = cData.status;
           mappedCout.updated_at = new Date().toISOString();
-          const { error } = await supabase.from('couts').update(mappedCout).eq('id', id);
+          const { error, data: affectedRows } = await supabase.from('couts').update(mappedCout).eq('id', id).select('id');
           if (error) console.error('[Sync] UPDATE_COUT échoué :', error.message);
-          success = checkResult(error);
+          success = checkResult(error) && await ensureRowsAffected('couts', id, affectedRows, 'update');
           break;
         }
         case 'DELETE_COUT': {
-          const { error } = await supabase.from('couts').delete().eq('id', action.payload.id);
+          const { error, data: affectedRows } = await supabase.from('couts').delete().eq('id', action.payload.id).select('id');
           if (error) console.error('[Sync] DELETE_COUT échoué :', error.message);
-          success = checkResult(error);
+          success = checkResult(error) && await ensureRowsAffected('couts', action.payload.id, affectedRows, 'delete');
           break;
         }
         case 'INSERT_OBJECTIF': {
@@ -1622,15 +1650,15 @@ async function processSyncQueueInner(): Promise<void> {
           if (data.status !== undefined) mapped.status = data.status;
           if (data.startDate !== undefined) mapped.start_date = data.startDate;
           if (data.endDate !== undefined) mapped.end_date = data.endDate;
-          const { error } = await supabase.from('objectifs').update(mapped).eq('id', id);
+          const { error, data: affectedRows } = await supabase.from('objectifs').update(mapped).eq('id', id).select('id');
           if (error) console.error('[Sync] UPDATE_OBJECTIF échoué :', error.message);
-          success = checkResult(error);
+          success = checkResult(error) && await ensureRowsAffected('objectifs', id, affectedRows, 'update');
           break;
         }
         case 'DELETE_OBJECTIF': {
-          const { error } = await supabase.from('objectifs').delete().eq('id', action.payload.id);
+          const { error, data: affectedRows } = await supabase.from('objectifs').delete().eq('id', action.payload.id).select('id');
           if (error) console.error('[Sync] DELETE_OBJECTIF échoué :', error.message);
-          success = checkResult(error);
+          success = checkResult(error) && await ensureRowsAffected('objectifs', action.payload.id, affectedRows, 'delete');
           break;
         }
         case 'INSERT_PRIME': {
@@ -1659,9 +1687,9 @@ async function processSyncQueueInner(): Promise<void> {
           const mapped: any = { status, updated_at: new Date().toISOString() };
           if (validatedBy !== undefined) mapped.validated_by = isUuid(validatedBy) ? validatedBy : null;
           if (justification !== undefined) mapped.justification = justification;
-          const { error } = await supabase.from('primes').update(mapped).eq('id', id);
+          const { error, data: affectedRows } = await supabase.from('primes').update(mapped).eq('id', id).select('id');
           if (error) console.error('[Sync] UPDATE_PRIME_STATUS échoué :', error.message);
-          success = checkResult(error);
+          success = checkResult(error) && await ensureRowsAffected('primes', id, affectedRows, 'update');
           break;
         }
         case 'INSERT_PRIME_AUDIT_LOG': {
@@ -1689,9 +1717,9 @@ async function processSyncQueueInner(): Promise<void> {
           if (data.weightVolume !== undefined) mapped.weight_volume = data.weightVolume;
           if (data.weightConversion !== undefined) mapped.weight_conversion = data.weightConversion;
           if (data.isActive !== undefined) mapped.is_active = data.isActive;
-          const { error } = await supabase.from('scoring_rules').update(mapped).eq('id', id);
+          const { error, data: affectedRows } = await supabase.from('scoring_rules').update(mapped).eq('id', id).select('id');
           if (error) console.error('[Sync] UPDATE_SCORING_RULE échoué :', error.message);
-          success = checkResult(error);
+          success = checkResult(error) && await ensureRowsAffected('scoring_rules', id, affectedRows, 'update');
           break;
         }
         case 'UPSERT_CLASSEMENT': {
@@ -1877,8 +1905,8 @@ async function processSyncQueueInner(): Promise<void> {
           break;
         }
         case 'DELETE_QUOTE': {
-          const { error } = await supabase.from('quotes').delete().eq('id', action.payload.id);
-          success = checkResult(error);
+          const { error, data: affectedRows } = await supabase.from('quotes').delete().eq('id', action.payload.id).select('id');
+          success = checkResult(error) && await ensureRowsAffected('quotes', action.payload.id, affectedRows, 'delete');
           break;
         }
         case 'UPSERT_DELIVERY_NOTE': {
@@ -1906,9 +1934,9 @@ async function processSyncQueueInner(): Promise<void> {
           break;
         }
         case 'DELETE_DELIVERY_NOTE': {
-          const { error } = await supabase.from('delivery_notes').delete().eq('id', action.payload.id);
+          const { error, data: affectedRows } = await supabase.from('delivery_notes').delete().eq('id', action.payload.id).select('id');
           if (error) console.error('[Sync] DELETE_DELIVERY_NOTE échoué :', error.message);
-          success = checkResult(error);
+          success = checkResult(error) && await ensureRowsAffected('delivery_notes', action.payload.id, affectedRows, 'delete');
           break;
         }
         case 'INSERT_SALE': {
@@ -2046,14 +2074,14 @@ async function processSyncQueueInner(): Promise<void> {
           if (updateData.commissionAmount !== undefined) mappedData.commission_amount = updateData.commissionAmount;
           if (updateData.status !== undefined) mappedData.status = updateData.status;
           if (updateData.paidAmount !== undefined) mappedData.paid_amount = updateData.paidAmount;
-          const { error } = await supabase.from('commissions').update(mappedData).eq('id', id);
+          const { error, data: affectedRows } = await supabase.from('commissions').update(mappedData).eq('id', id).select('id');
           if (error) console.error('[Sync] UPDATE_COMMISSION échoué :', error.message);
-          success = checkResult(error);
+          success = checkResult(error) && await ensureRowsAffected('commissions', id, affectedRows, 'update');
           break;
         }
         case 'DELETE_COMMISSION': {
-          const { error } = await supabase.from('commissions').delete().eq('id', action.payload.id);
-          success = checkResult(error);
+          const { error, data: affectedRows } = await supabase.from('commissions').delete().eq('id', action.payload.id).select('id');
+          success = checkResult(error) && await ensureRowsAffected('commissions', action.payload.id, affectedRows, 'delete');
           break;
         }
         case 'INSERT_INSTALLMENT': {
@@ -2138,14 +2166,14 @@ async function processSyncQueueInner(): Promise<void> {
           if (updateData.callCenterAssigneeId !== undefined) mappedData.call_center_assignee_id = isUuid(updateData.callCenterAssigneeId) ? updateData.callCenterAssigneeId : null;
           if (updateData.convertedClientId !== undefined) mappedData.converted_client_id = isUuid(updateData.convertedClientId) ? updateData.convertedClientId : null;
           if (updateData.updated_at !== undefined) mappedData.updated_at = updateData.updated_at;
-          const { error } = await supabase.from('prospects').update(mappedData).eq('id', id);
+          const { error, data: affectedRows } = await supabase.from('prospects').update(mappedData).eq('id', id).select('id');
           if (error) console.error('[Sync] UPDATE_PROSPECT échoué :', error.message);
-          success = checkResult(error);
+          success = checkResult(error) && await ensureRowsAffected('prospects', id, affectedRows, 'update');
           break;
         }
         case 'DELETE_PROSPECT': {
-          const { error } = await supabase.from('prospects').delete().eq('id', action.payload.id);
-          success = checkResult(error);
+          const { error, data: affectedRows } = await supabase.from('prospects').delete().eq('id', action.payload.id).select('id');
+          success = checkResult(error) && await ensureRowsAffected('prospects', action.payload.id, affectedRows, 'delete');
           break;
         }
         case 'CONVERT_PROSPECT': {
@@ -2173,8 +2201,8 @@ async function processSyncQueueInner(): Promise<void> {
           break;
         }
         case 'DELETE_PROSPECT_ACTIVITY': {
-          const { error } = await supabase.from('prospect_activities').delete().eq('id', action.payload.id);
-          success = checkResult(error);
+          const { error, data: affectedRows } = await supabase.from('prospect_activities').delete().eq('id', action.payload.id).select('id');
+          success = checkResult(error) && await ensureRowsAffected('prospect_activities', action.payload.id, affectedRows, 'delete');
           break;
         }
         case 'INSERT_PROSPECT_FOLLOW_UP': {
@@ -2203,14 +2231,14 @@ async function processSyncQueueInner(): Promise<void> {
           if (updateData.status !== undefined) mappedData.status = updateData.status;
           if (updateData.type !== undefined) mappedData.type = updateData.type;
           if (updateData.assignedTo !== undefined) mappedData.assigned_to = isUuid(updateData.assignedTo) ? updateData.assignedTo : null;
-          const { error } = await supabase.from('prospect_follow_ups').update(mappedData).eq('id', id);
+          const { error, data: affectedRows } = await supabase.from('prospect_follow_ups').update(mappedData).eq('id', id).select('id');
           if (error) console.error('[Sync] UPDATE_PROSPECT_FOLLOW_UP échoué :', error.message);
-          success = checkResult(error);
+          success = checkResult(error) && await ensureRowsAffected('prospect_follow_ups', id, affectedRows, 'update');
           break;
         }
         case 'DELETE_PROSPECT_FOLLOW_UP': {
-          const { error } = await supabase.from('prospect_follow_ups').delete().eq('id', action.payload.id);
-          success = checkResult(error);
+          const { error, data: affectedRows } = await supabase.from('prospect_follow_ups').delete().eq('id', action.payload.id).select('id');
+          success = checkResult(error) && await ensureRowsAffected('prospect_follow_ups', action.payload.id, affectedRows, 'delete');
           break;
         }
         case 'INSERT_CRM_APPOINTMENT': {
@@ -2239,9 +2267,9 @@ async function processSyncQueueInner(): Promise<void> {
           if (data.status !== undefined) mappedData.status = data.status;
           if (data.resultNotes !== undefined) mappedData.result_notes = data.resultNotes || null;
           if (data.updatedAt !== undefined) mappedData.updated_at = data.updatedAt;
-          const { error } = await supabase.from('crm_appointments').update(mappedData).eq('id', id);
+          const { error, data: affectedRows } = await supabase.from('crm_appointments').update(mappedData).eq('id', id).select('id');
           if (error) console.error('[Sync] UPDATE_CRM_APPOINTMENT échoué :', error.message);
-          success = checkResult(error);
+          success = checkResult(error) && await ensureRowsAffected('crm_appointments', id, affectedRows, 'update');
           break;
         }
         case 'INSERT_CATEGORY': {
@@ -2255,8 +2283,8 @@ async function processSyncQueueInner(): Promise<void> {
           break;
         }
         case 'DELETE_CATEGORY': {
-          const { error } = await supabase.from('categories').delete().eq('id', action.payload.id);
-          success = checkResult(error);
+          const { error, data: affectedRows } = await supabase.from('categories').delete().eq('id', action.payload.id).select('id');
+          success = checkResult(error) && await ensureRowsAffected('categories', action.payload.id, affectedRows, 'delete');
           break;
         }
         case 'UPDATE_SETTINGS': {
@@ -2313,8 +2341,8 @@ async function processSyncQueueInner(): Promise<void> {
           break;
         }
         case 'DELETE_ACTIVITY_REPORT': { // @deprecated V1
-          const { error } = await supabase.from('activity_reports').delete().eq('id', action.payload.id);
-          success = checkResult(error);
+          const { error, data: affectedRows } = await supabase.from('activity_reports').delete().eq('id', action.payload.id).select('id');
+          success = checkResult(error) && await ensureRowsAffected('activity_reports', action.payload.id, affectedRows, 'delete');
           break;
         }
         case 'INSERT_WEEKLY_REPORT': { // @deprecated V1
@@ -2338,9 +2366,9 @@ async function processSyncQueueInner(): Promise<void> {
           if (rest.kpis !== undefined) mapped.kpis = rest.kpis;
           if (status !== undefined) mapped.status = status;
           if (sent_at !== undefined) mapped.sent_at = sent_at;
-          const { error } = await supabase.from('weekly_reports').update(mapped).eq('id', action.payload.id);
+          const { error, data: affectedRows } = await supabase.from('weekly_reports').update(mapped).eq('id', action.payload.id).select('id');
           if (error) console.error('[Sync] UPDATE_WEEKLY_REPORT échoué :', error.message);
-          success = checkResult(error);
+          success = checkResult(error) && await ensureRowsAffected('weekly_reports', action.payload.id, affectedRows, 'update');
           break;
         }
         case 'INSERT_V2_DAILY_REPORT': {
@@ -2572,13 +2600,13 @@ async function processSyncQueueInner(): Promise<void> {
           break;
         }
         case 'DELETE_V2_WEEKLY_REPORT': {
-          const { error } = await supabase.from('v2_weekly_reports').delete().eq('id', action.payload.id);
-          success = checkResult(error);
+          const { error, data: affectedRows } = await supabase.from('v2_weekly_reports').delete().eq('id', action.payload.id).select('id');
+          success = checkResult(error) && await ensureRowsAffected('v2_weekly_reports', action.payload.id, affectedRows, 'delete');
           break;
         }
         case 'DELETE_V2_DAILY_REPORT': {
-          const { error } = await supabase.from('v2_daily_reports').delete().eq('id', action.payload.id);
-          success = checkResult(error);
+          const { error, data: affectedRows } = await supabase.from('v2_daily_reports').delete().eq('id', action.payload.id).select('id');
+          success = checkResult(error) && await ensureRowsAffected('v2_daily_reports', action.payload.id, affectedRows, 'delete');
           break;
         }
         case 'INSERT_CRM_FOLDER': {
@@ -2608,13 +2636,13 @@ async function processSyncQueueInner(): Promise<void> {
           break;
         }
         case 'UPDATE_CRM_FOLDER': {
-          let { error } = await supabase.from('crm_folders').update({
+          let { error, data: folderRows } = await supabase.from('crm_folders').update({
             name: action.payload.name,
             parent_id: isUuid(action.payload.parentId) ? action.payload.parentId : null,
             color: action.payload.color,
             is_shared: action.payload.isShared,
             updated_at: new Date().toISOString()
-          }).eq('id', action.payload.id);
+          }).eq('id', action.payload.id).select('id');
           if (error && isForeignKeyError(error)) {
             console.warn('[Sync] UPDATE_CRM_FOLDER violation FK détectée, auto-réparation');
             const fallback = await supabase.from('crm_folders').update({
@@ -2623,20 +2651,21 @@ async function processSyncQueueInner(): Promise<void> {
               color: action.payload.color,
               is_shared: action.payload.isShared,
               updated_at: new Date().toISOString()
-            }).eq('id', action.payload.id);
+            }).eq('id', action.payload.id).select('id');
             error = fallback.error;
+            folderRows = fallback.data;
           }
           if (error) console.error('[Sync] UPDATE_CRM_FOLDER échoué :', error.message);
-          success = checkResult(error);
+          success = checkResult(error) && await ensureRowsAffected('crm_folders', action.payload.id, folderRows, 'update');
           break;
         }
         case 'DELETE_CRM_FOLDER': {
           // Détacher d'abord les documents et sous-dossiers liés pour éviter les erreurs de clé étrangère
           await supabase.from('crm_documents').update({ folder_id: null }).eq('folder_id', action.payload.id);
           await supabase.from('crm_folders').update({ parent_id: null }).eq('parent_id', action.payload.id);
-          const { error } = await supabase.from('crm_folders').delete().eq('id', action.payload.id);
+          const { error, data: affectedRows } = await supabase.from('crm_folders').delete().eq('id', action.payload.id).select('id');
           if (error) console.error('[Sync] DELETE_CRM_FOLDER échoué :', error.message);
-          success = checkResult(error);
+          success = checkResult(error) && await ensureRowsAffected('crm_folders', action.payload.id, affectedRows, 'delete');
           break;
         }
         // ─── Modules CRM Responsables : Tiers ───
@@ -2858,7 +2887,7 @@ async function processSyncQueueInner(): Promise<void> {
           if (updates.category !== undefined) dbUpdates.category = updates.category || 'Autre';
           if (updates.isShared !== undefined) dbUpdates.is_shared = !!updates.isShared;
 
-          let { error } = await supabase.from('crm_documents').update(dbUpdates).eq('id', id);
+          let { error, data: docRows } = await supabase.from('crm_documents').update(dbUpdates).eq('id', id).select('id');
           if (error && isForeignKeyError(error)) {
             console.warn('[Sync] UPDATE_DOCUMENT violation FK détectée, repli sans les relations');
             const fallback = await supabase.from('crm_documents').update({
@@ -2871,23 +2900,26 @@ async function processSyncQueueInner(): Promise<void> {
               category: updates.category || 'Autre',
               is_shared: !!updates.isShared,
               updated_at: new Date().toISOString()
-            }).eq('id', id);
+            }).eq('id', id).select('id');
             error = fallback.error;
+            docRows = fallback.data;
           }
           if (error) console.error('[Sync] UPDATE_DOCUMENT DB Error:', error.message);
-          success = checkResult(error);
+          success = checkResult(error) && await ensureRowsAffected('crm_documents', id, docRows, 'update');
           break;
         }
         case 'DELETE_DOCUMENT': {
-          const { error } = await supabase.from('crm_documents').delete().eq('id', action.payload.id);
-          if (action.payload.filePath) {
+          const { error, data: affectedRows } = await supabase.from('crm_documents').delete().eq('id', action.payload.id).select('id');
+          const deleted = !error && await ensureRowsAffected('crm_documents', action.payload.id, affectedRows, 'delete');
+          // Le fichier n'est retiré que si la fiche l'a bien été (sinon : refus de droits).
+          if (deleted && action.payload.filePath) {
             try {
               await supabase.storage.from('crm_documents').remove([action.payload.filePath]);
             } catch (err) {
               console.warn('[Sync] DELETE_DOCUMENT Storage remove warning:', err);
             }
           }
-          success = checkResult(error);
+          success = checkResult(error) && deleted;
           break;
         }
         case 'INSERT_NOTIFICATION': {
@@ -2964,17 +2996,17 @@ async function processSyncQueueInner(): Promise<void> {
           break;
         }
         case 'DELETE_PRESTATION': {
-          const { error } = await supabase.from('prestations').delete().eq('id', action.payload.id);
-          success = checkResult(error);
+          const { error, data: affectedRows } = await supabase.from('prestations').delete().eq('id', action.payload.id).select('id');
+          success = checkResult(error) && await ensureRowsAffected('prestations', action.payload.id, affectedRows, 'delete');
           break;
         }
         case 'UPDATE_PRESTATION': {
           const { id, ...updateData } = action.payload;
-          const { error } = await supabase.from('prestations').update({
+          const { error, data: affectedRows } = await supabase.from('prestations').update({
             code: updateData.code, name: updateData.name, description: updateData.description, price: updateData.price, service_id: isUuid(updateData.serviceId) ? updateData.serviceId : null, unit: updateData.unit, cost_price: updateData.costPrice || 0
-          }).eq('id', id);
+          }).eq('id', id).select('id');
           if (error) console.error('[Sync] UPDATE_PRESTATION échoué :', error.message);
-          success = checkResult(error);
+          success = checkResult(error) && await ensureRowsAffected('prestations', id, affectedRows, 'update');
           break;
         }
         case 'INSERT_SERVICE': {
@@ -2996,14 +3028,14 @@ async function processSyncQueueInner(): Promise<void> {
           if (updateData.description !== undefined) mapped.description = updateData.description;
           if (updateData.members !== undefined) mapped.members = updateData.members;
           if (updateData.commissionRate !== undefined) mapped.commission_rate = updateData.commissionRate;
-          const { error } = await supabase.from('services').update(mapped).eq('id', id);
+          const { error, data: affectedRows } = await supabase.from('services').update(mapped).eq('id', id).select('id');
           if (error) console.error('[Sync] UPDATE_SERVICE échoué :', error.message);
-          success = checkResult(error);
+          success = checkResult(error) && await ensureRowsAffected('services', id, affectedRows, 'update');
           break;
         }
         case 'DELETE_SERVICE': {
-          const { error } = await supabase.from('services').delete().eq('id', action.payload.id);
-          success = checkResult(error);
+          const { error, data: affectedRows } = await supabase.from('services').delete().eq('id', action.payload.id).select('id');
+          success = checkResult(error) && await ensureRowsAffected('services', action.payload.id, affectedRows, 'delete');
           break;
         }
         // === POS SYNC ===
@@ -3921,13 +3953,13 @@ async function processSyncQueueInner(): Promise<void> {
         }
         case 'UPDATE_PRODUCT_COMPLETION': {
           const { id, ...data } = action.payload;
-          const { error } = await supabase.from('product_completions').update(data).eq('id', id);
-          success = checkResult(error);
+          const { error, data: affectedRows } = await supabase.from('product_completions').update(data).eq('id', id).select('id');
+          success = checkResult(error) && await ensureRowsAffected('product_completions', id, affectedRows, 'update');
           break;
         }
         case 'DELETE_PRODUCT_COMPLETION': {
-          const { error } = await supabase.from('product_completions').delete().eq('id', action.payload.id);
-          success = checkResult(error);
+          const { error, data: affectedRows } = await supabase.from('product_completions').delete().eq('id', action.payload.id).select('id');
+          success = checkResult(error) && await ensureRowsAffected('product_completions', action.payload.id, affectedRows, 'delete');
           break;
         }
         case 'INSERT_IMPORT_SESSION': {
@@ -3964,13 +3996,13 @@ async function processSyncQueueInner(): Promise<void> {
           if (data.successfulUpdates !== undefined) mapped.successful_updates = data.successfulUpdates;
           if (data.ignoredRows !== undefined) mapped.ignored_rows = data.ignoredRows;
           if (data.completedAt !== undefined) mapped.completed_at = data.completedAt;
-          const { error } = await supabase.from('import_sessions').update(mapped).eq('id', id);
-          success = checkResult(error);
+          const { error, data: affectedRows } = await supabase.from('import_sessions').update(mapped).eq('id', id).select('id');
+          success = checkResult(error) && await ensureRowsAffected('import_sessions', id, affectedRows, 'update');
           break;
         }
         case 'DELETE_IMPORT_SESSION': {
-          const { error } = await supabase.from('import_sessions').delete().eq('id', action.payload.id);
-          success = checkResult(error);
+          const { error, data: affectedRows } = await supabase.from('import_sessions').delete().eq('id', action.payload.id).select('id');
+          success = checkResult(error) && await ensureRowsAffected('import_sessions', action.payload.id, affectedRows, 'delete');
           break;
         }
         case 'INSERT_IMPORT_ERROR': {
@@ -4033,50 +4065,35 @@ async function processSyncQueueInner(): Promise<void> {
           break;
         }
         case 'DELETE_INVOICE': {
+          // Lignes et règlements partent en cascade (FK ON DELETE CASCADE) : on supprime
+          // la facture seule. Avant, les règlements étaient supprimés d'abord, même
+          // quand la suppression de la facture était ensuite refusée (droits).
           const id = action.payload.id;
-          const e1 = (await supabase.from('invoice_payments').delete().eq('invoice_id', id)).error;
-          const e2 = (await supabase.from('invoice_items').delete().eq('invoice_id', id)).error;
-          const e3 = (await supabase.from('invoices').delete().eq('id', id)).error;
-          const err = e1 || e2 || e3;
+          const { error: err, data: affectedRows } = await supabase.from('invoices').delete().eq('id', id).select('id');
           if (err) {
             if (isNetworkOrTransientError(err)) throw new Error(`[NetworkError] ${err.message}`);
             console.error('[Sync] DELETE_INVOICE échoué :', err.message);
           }
-          success = checkResult(err);
+          success = checkResult(err) && await ensureRowsAffected('invoices', id, affectedRows, 'delete');
           break;
         }
         case 'UPSERT_INVOICE_PAYMENT': {
-          const { payment, invoiceUpdate } = action.payload || {};
+          // Montant payé / reste / statut de la facture : recalculés côté serveur
+          // (trigger trg_invoice_payments_sync_invoice, incrément atomique).
+          // On n'envoie plus l'instantané local de la facture : deux encaissements
+          // simultanés sur deux postes s'écrasaient (dernier écrivain gagnant).
+          const { payment } = action.payload || {};
           const { error } = await supabase.from('invoice_payments').upsert(payment, { onConflict: 'id' });
-          let invOk = !error;
-          if (!error && invoiceUpdate?.id) {
-            const { id: _omitId, created_at: _omitCreated, ...invoicePatch } = invoiceUpdate;
-            const { error: invErr } = await supabase.from('invoices').update(invoicePatch).eq('id', invoiceUpdate.id);
-            if (invErr) {
-              if (isNetworkOrTransientError(invErr)) throw new Error(`[NetworkError] ${invErr.message}`);
-              console.error('[Sync] UPSERT_INVOICE_PAYMENT statut échoué :', invErr.message);
-              invOk = false;
-            }
-          }
           if (error) console.error('[Sync] UPSERT_INVOICE_PAYMENT échoué :', error.message);
-          success = !error && invOk ? checkResult(error) : false;
+          success = checkResult(error);
           break;
         }
         case 'DELETE_INVOICE_PAYMENT': {
-          const { id, invoiceUpdate } = action.payload || {};
-          const { error } = await supabase.from('invoice_payments').delete().eq('id', id);
-          let invOk = !error;
-          if (!error && invoiceUpdate?.id) {
-            const { id: _omitId, created_at: _omitCreated, ...invoicePatch } = invoiceUpdate;
-            const { error: invErr } = await supabase.from('invoices').update(invoicePatch).eq('id', invoiceUpdate.id);
-            if (invErr) {
-              if (isNetworkOrTransientError(invErr)) throw new Error(`[NetworkError] ${invErr.message}`);
-              console.error('[Sync] DELETE_INVOICE_PAYMENT statut échoué :', invErr.message);
-              invOk = false;
-            }
-          }
+          // Totaux de la facture recalculés côté serveur (trigger), cf. UPSERT_INVOICE_PAYMENT.
+          const { id } = action.payload || {};
+          const { error, data: affectedRows } = await supabase.from('invoice_payments').delete().eq('id', id).select('id');
           if (error) console.error('[Sync] DELETE_INVOICE_PAYMENT échoué :', error.message);
-          success = !error && invOk ? checkResult(error) : false;
+          success = checkResult(error) && await ensureRowsAffected('invoice_payments', id, affectedRows, 'delete');
           break;
         }
         case 'UPDATE_PROFILE': {
@@ -4169,9 +4186,9 @@ async function processSyncQueueInner(): Promise<void> {
           break;
         }
         case 'DELETE_PROFILE': {
-          const { error } = await supabase.from('profiles').delete().eq('id', action.payload.id);
+          const { error, data: affectedRows } = await supabase.from('profiles').delete().eq('id', action.payload.id).select('id');
           if (error) console.error('[Sync] DELETE_PROFILE échoué :', error.message);
-          success = checkResult(error);
+          success = checkResult(error) && await ensureRowsAffected('profiles', action.payload.id, affectedRows, 'delete');
           break;
         }
         default:

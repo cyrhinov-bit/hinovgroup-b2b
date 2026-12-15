@@ -82,6 +82,50 @@ const mergeKeepChildren = <T extends { id: string }>(
   return { merged, healedIds };
 };
 
+// ─── Fusion CRM : propagation des suppressions + modifications en attente ───
+// Ids d'entités ayant une action en file, en erreur ou archivée : jamais élaguées
+// (création pas encore envoyée) ni écrasées par l'état serveur (plus ancien).
+const payloadEntityIds = (p: any): string[] =>
+  [p?.id, p?.invoice?.id, p?.payment?.id, p?.quote?.id].filter((x: any) => x !== undefined && x !== null && x !== '').map(String);
+const getAllPendingEntityIds = async (): Promise<Set<string>> => {
+  const out = new Set<string>();
+  try {
+    const queue = (await db.syncQueue.getItem<any[]>('queue').catch(() => null)) || [];
+    const errors = (await db.syncErrors.getItem<any[]>('errors').catch(() => null)) || [];
+    const archived = (await db.syncErrors.getItem<any[]>('archived').catch(() => null)) || [];
+    for (const a of queue) payloadEntityIds(a?.payload).forEach(id => out.add(id));
+    for (const e of [...errors, ...archived]) payloadEntityIds(e?.action?.payload).forEach(id => out.add(id));
+  } catch { /* best-effort */ }
+  return out;
+};
+// Marge anti-course : un élément tout juste créé peut ne pas figurer dans une
+// lecture serveur lancée juste avant son envoi.
+const RECENT_LOCAL_MS = 10 * 60 * 1000;
+const isRecentLocal = (item: any): boolean => {
+  const t = Date.parse(item?.updatedAt || item?.updated_at || item?.createdAt || item?.created_at || '');
+  return Number.isFinite(t) && Date.now() - t < RECENT_LOCAL_MS;
+};
+// canPrune n'est vrai qu'avec une session Supabase valide : sans session, la RLS
+// renvoie des listes VIDES sans erreur, ce qui effacerait tout le cache local.
+const finalizeCrmMerge = <T extends { id: string }>(
+  merged: T[],
+  local: T[] | null | undefined,
+  parsed: T[],
+  pending: Set<string>,
+  canPrune: boolean
+): T[] => {
+  let out = merged;
+  if (canPrune) {
+    const serverIds = new Set(parsed.map(p => String(p.id)));
+    out = out.filter(it => serverIds.has(String(it.id)) || pending.has(String(it.id)) || isRecentLocal(it));
+  }
+  if (pending.size > 0 && local && local.length > 0) {
+    const localById = new Map(local.map(i => [String(i.id), i]));
+    out = out.map(it => (pending.has(String(it.id)) && localById.has(String(it.id)) ? localById.get(String(it.id))! : it));
+  }
+  return out;
+};
+
 // Entités POS ayant une action encore en file : l'état serveur est plus ancien
 // que l'état local (ex : clôture de caisse non encore envoyée). Le pull ne doit
 // pas les écraser (avant : la session clôturée redevenait « Ouverte »).
@@ -1125,7 +1169,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
                 if (from === 0) {
                   if (/\bid\b|column/i.test(res.error.message || '')) tablesWithoutCreatedAt.add(table);
                   const r2 = await withTimeout<any>(supabase.from(table).select(select).range(0, PAGE - 1), 15000);
-                  if (r2 && !r2.error && Array.isArray(r2.data)) return r2.data;
+                  // Repli accepté seulement s'il est COMPLET (< 1 page) : un résultat
+                  // tronqué ferait élaguer à tort les lignes au-delà (fusion CRM).
+                  if (r2 && !r2.error && Array.isArray(r2.data) && r2.data.length < PAGE) return r2.data;
                 }
                 return null;
               }
@@ -1223,6 +1269,18 @@ export function AppProvider({ children }: { children: ReactNode }) {
           invoicesData, invoiceItemsData, invoicePaymentsData
         ] = await fetchInBatches(fetchTasks, 6);
 
+        // CRM : suppressions propagées (H3) et modifications locales en attente
+        // protégées (M1). Élagage seulement avec une session serveur valide.
+        const crmPendingIds = await getAllPendingEntityIds();
+        let canPruneCrm = false;
+        try {
+          const { data: sessionData } = await supabase.auth.getSession();
+          canPruneCrm = typeof navigator !== 'undefined' && navigator.onLine
+            && !!sessionData?.session?.user?.id && sessionData.session.user.id === currentUser?.id;
+        } catch { canPruneCrm = false; }
+        const reconcilePull = <T extends { id: string }>(local: T[] | null | undefined, parsed: T[]): T[] =>
+          finalizeCrmMerge(mergeData(local, parsed), local, parsed, crmPendingIds, canPruneCrm);
+
         if (profilesData && profilesData.length > 0) {
           const parsedUsers = profilesData.map((p: any) => {
             const cachedUser = cachedUsers?.find((u: any) => u.id === p.id);
@@ -1281,7 +1339,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           }
         }
         
-        if (crmDocumentsData && crmDocumentsData.length > 0) {
+        if (Array.isArray(crmDocumentsData)) {
           const parsedCrmDocuments = crmDocumentsData.map((d: any) => ({
             id: d.id,
             name: d.name,
@@ -1296,11 +1354,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
             createdAt: d.created_at || d.createdAt,
             updatedAt: d.updated_at || d.updatedAt
           }));
-          const mergedCrmDocuments = mergeData(cachedCrmDocuments, parsedCrmDocuments);
+          const mergedCrmDocuments = reconcilePull(cachedCrmDocuments, parsedCrmDocuments);
           setCrmDocuments(mergedCrmDocuments); await db.documents.setItem('data', mergedCrmDocuments);
         }
 
-        if (crmFoldersData && crmFoldersData.length > 0) {
+        if (Array.isArray(crmFoldersData)) {
           const parsedFolders = crmFoldersData.map((f: any) => ({
             id: f.id,
             name: f.name,
@@ -1310,7 +1368,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
             isShared: f.is_shared !== undefined ? !!f.is_shared : !!f.isShared,
             createdAt: f.created_at || f.createdAt
           }));
-          const mergedFolders = mergeData(cachedCrmFolders, parsedFolders);
+          const mergedFolders = reconcilePull(cachedCrmFolders, parsedFolders);
           setCrmFolders(mergedFolders); await db.crmFolders.setItem('data', mergedFolders);
         }
 
@@ -1319,11 +1377,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
           setNotifications(mergedNotifications); await db.notifications.setItem('data', mergedNotifications);
         }
 
-        if (clientsData && clientsData.length > 0) {
+        if (Array.isArray(clientsData)) {
           const parsedClients = clientsData.map((c: any) => ({
             id: c.id, name: c.name, email: c.email, phone: c.phone, contact: c.contact, company: c.company, address: c.address, status: c.status || 'Actif', commercialId: c.commercial_id, serviceId: c.service_id || undefined, createdAt: c.created_at
           }));
-          const merged = mergeData(cachedClients, parsedClients);
+          const merged = reconcilePull(cachedClients, parsedClients);
           setClients(merged); await db.clients.setItem('data', merged);
         }
         if (facturePaiementsData && facturePaiementsData.length > 0) {
@@ -1347,7 +1405,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           const merged = mergeData(cachedFacturePaiements, parsedPaiements);
           setFacturePaiements(merged); await db.facturePaiements.setItem('data', merged);
         }
-        if (coutsData && coutsData.length > 0) {
+        if (Array.isArray(coutsData)) {
           const parsedCouts = coutsData.map((c: any) => ({
             id: c.id,
             reference: c.reference,
@@ -1369,7 +1427,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
             createdAt: c.created_at,
             updatedAt: c.updated_at
           }));
-          const merged = mergeData(cachedCouts, parsedCouts);
+          const merged = reconcilePull(cachedCouts, parsedCouts);
           setCouts(merged); await db.couts.setItem('data', merged);
         }
         if (scoringRulesData && scoringRulesData.length > 0) {
@@ -1386,7 +1444,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           const merged = mergeData(cachedScoringRules, parsedRules);
           setScoringRules(merged); await db.scoringRules.setItem('data', merged);
         }
-        if (objectifsData && objectifsData.length > 0) {
+        if (Array.isArray(objectifsData)) {
           const parsedObj = objectifsData.map((o: any) => ({
             id: o.id,
             profileId: o.profile_id,
@@ -1402,7 +1460,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
             createdBy: o.created_by || undefined,
             createdAt: o.created_at
           }));
-          const merged = mergeData(cachedObjectifs, parsedObj);
+          const merged = reconcilePull(cachedObjectifs, parsedObj);
           setObjectifs(merged); await db.objectifs.setItem('data', merged);
         }
         if (classementsData && classementsData.length > 0) {
@@ -1423,7 +1481,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           const merged = mergeData(cachedClassements, parsedCl);
           setClassements(merged); await db.classements.setItem('data', merged);
         }
-        if (primesData && primesData.length > 0) {
+        if (Array.isArray(primesData)) {
           const parsedPrimes = primesData.map((p: any) => ({
             id: p.id,
             reference: p.reference,
@@ -1439,7 +1497,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
             createdAt: p.created_at,
             updatedAt: p.updated_at
           }));
-          const merged = mergeData(cachedPrimes, parsedPrimes);
+          const merged = reconcilePull(cachedPrimes, parsedPrimes);
           setPrimes(merged); await db.primes.setItem('data', merged);
         }
         if (primeAuditLogsData && primeAuditLogsData.length > 0) {
@@ -1457,7 +1515,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           const merged = mergeData(cachedPrimeAuditLogs, parsedLogs);
           setPrimeAuditLogs(merged); await db.primeAuditLogs.setItem('data', merged);
         }
-        if (servicesData && servicesData.length > 0) {
+        if (Array.isArray(servicesData)) {
           const parsedServices = servicesData.map((s: any) => ({
             id: s.id,
             name: s.name,
@@ -1466,12 +1524,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
             managerId: s.manager_id || s.managerId,
             commissionRate: s.commission_rate !== undefined && s.commission_rate !== null ? Number(s.commission_rate) : undefined
           }));
-          const merged = mergeData(cachedServices, parsedServices);
+          const merged = reconcilePull(cachedServices, parsedServices);
           setServices(merged); await db.services.setItem('data', merged);
         }
-        if (prestationsData && prestationsData.length > 0) {
+        if (Array.isArray(prestationsData)) {
           const parsedPrestations = prestationsData.map((p: any) => ({...p, serviceId: p.service_id, costPrice: p.cost_price ?? 0})) as Prestation[];
-          const merged = mergeData(cachedPrestations, parsedPrestations);
+          const merged = reconcilePull(cachedPrestations, parsedPrestations);
           setPrestations(merged); await db.prestations.setItem('data', merged);
         }
         if (settingsData) {
@@ -1494,7 +1552,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           };
           setSettings(parsedSettings); await db.settings.setItem('data', parsedSettings);
         }
-        if (quotesData && quotesData.length > 0) {
+        if (Array.isArray(quotesData)) {
           const parsedQuotes = quotesData.map((q: any) => ({
             id: q.id, quoteNumber: q.quote_number, clientId: q.client_id, commercialId: q.commercial_id, serviceId: q.service_id, subject: q.subject, subtotal: q.subtotal, total: q.total, status: q.status, date: q.date,
             validUntil: q.valid_until || undefined, paymentTerms: q.payment_terms || undefined, notes: q.notes || undefined, signatoryName: q.signatory_name || undefined, signatoryRole: q.signatory_role || undefined,
@@ -1503,7 +1561,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
             lines: (q.quote_lines || []).map((l: any) => ({ id: l.id, prestationId: l.prestation_id, description: l.description, quantity: l.quantity, unit: l.unit || undefined, unitPrice: l.unit_price, total: l.total, discountPercent: l.discount_percent || 0, costPrice: l.cost_price || 0 }))
           }));
           const mergedQuotes = mergeKeepChildren(cachedQuotes, parsedQuotes, ['lines']);
-          const merged = mergedQuotes.merged;
+          const merged = finalizeCrmMerge(mergedQuotes.merged, cachedQuotes, parsedQuotes, crmPendingIds, canPruneCrm);
           setQuotes(merged); await db.quotes.setItem('data', merged);
           await healQueueMissingChildren(new Map((cachedQuotes || []).map(q => [q.id, q])), mergedQuotes.healedIds, 'INSERT_QUOTE');
         }
@@ -1581,7 +1639,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
             .filter(followUp => accessibleProspectIds.has(followUp.prospectId));
           setProspectFollowUps(merged); await db.prospectFollowUps.setItem('data', merged);
         }
-        if (crmAppointmentsData && crmAppointmentsData.length > 0) {
+        if (Array.isArray(crmAppointmentsData)) {
           const parsedAppointments: ProspectAppointment[] = crmAppointmentsData.map((a: any) => ({
             id: a.id,
             prospectId: a.prospect_id,
@@ -1594,13 +1652,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
             createdAt: a.created_at,
             updatedAt: a.updated_at
           }));
-          const merged = mergeData(cachedCrmAppointments, parsedAppointments)
+          const merged = reconcilePull(cachedCrmAppointments, parsedAppointments)
             .filter(appointment => accessibleProspectIds.has(appointment.prospectId));
           setCrmAppointments(merged); await db.crmAppointments.setItem('data', merged);
         }
-        if (categoriesData && categoriesData.length > 0) {
+        if (Array.isArray(categoriesData)) {
           const parsedCategories = categoriesData.map((c: any) => ({ id: c.id, serviceId: c.service_id, name: c.name }));
-          const merged = mergeData(cachedCategories, parsedCategories);
+          const merged = reconcilePull(cachedCategories, parsedCategories);
           setCategories(merged); await db.categories.setItem('data', merged);
         }
         if (activityReportsData && activityReportsData.length > 0) {
@@ -1918,7 +1976,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           await healQueueMissingChildren(new Map((latestLocalReturns || []).map(r => [r.id, r])), keptRet.healedIds, 'INSERT_POS_RETURN');
         }
 
-        if (crmTiersData && crmTiersData.length > 0) {
+        if (Array.isArray(crmTiersData)) {
           const parsed: ClientFournisseur[] = crmTiersData.map((t: any) => ({
             id: t.id,
             type: String(t.type || 'CLIENT').toUpperCase() as any,
@@ -1931,11 +1989,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
             cree_par_nom: t.cree_par_nom || undefined,
             created_at: t.created_at
           }));
-          const merged = mergeData(cachedCrmTiers, parsed);
+          const merged = reconcilePull(cachedCrmTiers, parsed);
           setCrmTiers(merged); await db.crmTiers.setItem('data', merged);
         }
 
-        if (crmCommerciauxData && crmCommerciauxData.length > 0) {
+        if (Array.isArray(crmCommerciauxData)) {
           const parsed: AgentCommercial[] = crmCommerciauxData.map((c: any) => ({
             id: c.id,
             nom: c.nom,
@@ -1948,11 +2006,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
             cree_par_nom: c.cree_par_nom || undefined,
             created_at: c.created_at
           }));
-          const merged = mergeData(cachedCrmCommerciaux, parsed);
+          const merged = reconcilePull(cachedCrmCommerciaux, parsed);
           setCrmCommerciaux(merged); await db.crmCommerciaux.setItem('data', merged);
         }
 
-        if (crmPrestationsData && crmPrestationsData.length > 0) {
+        if (Array.isArray(crmPrestationsData)) {
           const parsed: PrestationCommande[] = crmPrestationsData.map((p: any) => ({
             id: p.id,
             reference: p.reference,
@@ -1992,11 +2050,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
             created_at: (p as any).created_at || undefined,
             updated_at: (p as any).updated_at || undefined
           }));
-          const merged = mergeData(cachedCrmPrestations, parsed);
+          const merged = reconcilePull(cachedCrmPrestations, parsed);
           setCrmPrestations(merged); await db.crmPrestations.setItem('data', merged);
         }
 
-        if (crmCaisseData && crmCaisseData.length > 0) {
+        if (Array.isArray(crmCaisseData)) {
           const parsed: MouvementCaisse[] = crmCaisseData.map((m: any) => ({
             id: m.id,
             type: m.type,
@@ -2016,11 +2074,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
             created_at: m.created_at,
             updated_at: m.updated_at || undefined
           }));
-          const merged = mergeData(cachedCrmCaisse, parsed);
+          const merged = reconcilePull(cachedCrmCaisse, parsed);
           setCrmCaisse(merged); await db.crmCaisse.setItem('data', merged);
         }
 
-        if (crmCommissionsData && crmCommissionsData.length > 0) {
+        if (Array.isArray(crmCommissionsData)) {
           const parsed: CommissionPrestation[] = crmCommissionsData.map((c: any) => ({
             id: c.id,
             prestation_id: c.prestation_id,
@@ -2040,11 +2098,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
             created_at: c.created_at,
             updated_at: c.updated_at || undefined
           }));
-          const merged = mergeData(cachedCrmCommissions, parsed);
+          const merged = reconcilePull(cachedCrmCommissions, parsed);
           setCrmCommissions(merged); await db.crmCommissions.setItem('data', merged);
         }
 
-        if (crmArticlesData && crmArticlesData.length > 0) {
+        if (Array.isArray(crmArticlesData)) {
           const parsed: CatalogueArticle[] = crmArticlesData.map((a: any) => ({
             id: a.id,
             code_article: a.code_article,
@@ -2062,11 +2120,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
             created_at: a.created_at,
             updated_at: a.updated_at
           }));
-          const merged = mergeData(cachedCrmArticles, parsed);
+          const merged = reconcilePull(cachedCrmArticles, parsed);
           setCrmArticles(merged); await db.crmArticles.setItem('data', merged);
         }
 
-        if (crmStockMouvementsData && crmStockMouvementsData.length > 0) {
+        if (Array.isArray(crmStockMouvementsData)) {
           const parsed: MouvementStock[] = crmStockMouvementsData.map((m: any) => ({
             id: m.id,
             article_id: m.article_id || undefined,
@@ -2080,11 +2138,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
             cree_par_nom: m.cree_par_nom || undefined,
             created_at: m.created_at
           }));
-          const merged = mergeData(cachedCrmStockMouvements, parsed);
+          const merged = reconcilePull(cachedCrmStockMouvements, parsed);
           setCrmStockMouvements(merged); await db.crmStockMouvements.setItem('data', merged);
         }
 
-        if (crmMaintenanceData && crmMaintenanceData.length > 0) {
+        if (Array.isArray(crmMaintenanceData)) {
           const parsed: InterventionMaintenance[] = crmMaintenanceData.map((m: any) => ({
             id: m.id,
             reference: m.reference,
@@ -2108,11 +2166,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
             created_at: m.created_at,
             updated_at: m.updated_at
           }));
-          const merged = mergeData(cachedCrmMaintenance, parsed);
+          const merged = reconcilePull(cachedCrmMaintenance, parsed);
           setCrmMaintenance(merged); await db.crmMaintenance.setItem('data', merged);
         }
 
-        if (crmTechniciensData && crmTechniciensData.length > 0) {
+        if (Array.isArray(crmTechniciensData)) {
           const parsed: TechnicienMaintenance[] = crmTechniciensData.map((t: any) => ({
             id: t.id,
             nom: t.nom,
@@ -2125,11 +2183,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
             created_at: t.created_at,
             updated_at: t.updated_at
           }));
-          const merged = mergeData(cachedCrmTechniciens, parsed);
+          const merged = reconcilePull(cachedCrmTechniciens, parsed);
           setCrmTechniciens(merged); await db.crmTechniciens.setItem('data', merged);
         }
 
-        if (invoicesData && invoicesData.length > 0) {
+        if (Array.isArray(invoicesData)) {
           // Jointure locale des lignes (fetch séparé, cf. fetchTasks) : regroupe
           // par invoice_id au lieu de l'embed PostgREST défaillant en prod.
           const itemsByInvoice = new Map<string, any[]>();
@@ -2175,7 +2233,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
               hinovMargin: Number(inv.hinov_margin) || 0,
               amountPaid: Number(inv.amount_paid) || 0,
               remainingAmount: Number(inv.remaining_amount) || 0,
-              status: (inv.status as InvoiceStatus) || 'ÉMISE',
+              // Statut effectif : une facture échue non soldée est « EN_RETARD » même si
+              // le statut stocké n'a pas été réécrit depuis l'échéance.
+              status: ((): InvoiceStatus => {
+                const s = (inv.status as InvoiceStatus) || 'ÉMISE';
+                const today = new Date().toISOString().split('T')[0];
+                const unpaid = (Number(inv.remaining_amount) || 0) > 0;
+                // Même règle que computeInvoiceStatus : un paiement partiel prime sur le retard.
+                return s === 'ÉMISE' && unpaid && inv.due_date && String(inv.due_date) < today ? 'EN_RETARD' : s;
+              })(),
               notes: inv.notes || undefined,
               createdBy: inv.created_by || undefined,
               createdAt: inv.created_at,
@@ -2195,12 +2261,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
               }))
             };
           });
-          const merged = mergeData(cachedInvoices, parsed);
+          const merged = reconcilePull(cachedInvoices, parsed);
           setInvoices(merged);
           await db.invoices.setItem('data', merged);
         }
 
-        if (invoicePaymentsData && invoicePaymentsData.length > 0) {
+        if (Array.isArray(invoicePaymentsData)) {
           const parsed: InvoicePayment[] = invoicePaymentsData.map((p: any) => ({
             id: p.id,
             invoiceId: p.invoice_id,
@@ -2213,7 +2279,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
             createdBy: p.created_by || undefined,
             createdAt: p.created_at
           }));
-          const merged = mergeData(cachedInvoicePayments, parsed);
+          const merged = reconcilePull(cachedInvoicePayments, parsed);
           setInvoicePayments(merged);
           await db.invoicePayments.setItem('data', merged);
         }
@@ -5840,6 +5906,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       ...existing,
       ...data,
       id,
+      // Le créateur d'origine est conservé : la page Factures envoyait l'éditeur
+      // courant, ce qui retirait la facture à son auteur à chaque modification.
+      createdBy: existing.createdBy || data.createdBy,
       totalAmount,
       costAmount,
       grossMargin,
@@ -5871,7 +5940,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
           created_at: it.createdAt || now
         }))
       : undefined;
-    await queueSyncAction('UPSERT_INVOICE', { invoice: buildDbInvoice(updated), items: itemsPayload, replaceItems: data.items !== undefined });
+    // Montant payé : le serveur l'incrémente à chaque règlement (trigger). On ne le
+    // renvoie que s'il a été modifié explicitement (saisie « déjà payé »), sinon un
+    // instantané local périmé écraserait un encaissement fait sur un autre poste.
+    // Reste à payer et statut sont recalculés par le serveur.
+    const dbInvoice = buildDbInvoice(updated);
+    const paidChanged = data.amountPaid !== undefined && Number(data.amountPaid) !== Number(existing.amountPaid || 0);
+    if (!paidChanged) {
+      delete dbInvoice.amount_paid;
+      delete dbInvoice.remaining_amount;
+    }
+    await queueSyncAction('UPSERT_INVOICE', { invoice: dbInvoice, items: itemsPayload, replaceItems: data.items !== undefined });
   };
 
   const updateInvoiceStatus = async (id: string, status: InvoiceStatus) => {
@@ -5882,9 +5961,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
     await db.invoices.setItem('data', next);
 
     if (target) {
-      await queueSyncAction('UPSERT_INVOICE', {
-        invoice: buildDbInvoice({ ...target, status, updatedAt: now })
-      });
+      // Changement de statut seul : pas de montants (tenus par le serveur).
+      const dbInvoice = buildDbInvoice({ ...target, status, updatedAt: now });
+      delete dbInvoice.amount_paid;
+      delete dbInvoice.remaining_amount;
+      await queueSyncAction('UPSERT_INVOICE', { invoice: dbInvoice });
     }
   };
 
@@ -5911,8 +5992,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const paidBase = Math.max(totalPaidBefore, Number(targetInvoice?.amountPaid) || 0);
     const newTotalPaid = paidBase + (Number(paymentData.amount) || 0);
 
-    const seq = (invoicePayments.length + 1).toString().padStart(4, '0');
-    const paymentNumber = paymentData.paymentNumber || `PAY-${new Date().getFullYear()}-${seq}`;
+    // Numéro : suite du plus grand numéro connu + suffixe tiré de l'id (unique même
+    // si deux postes hors ligne calculent la même suite ; avant : compteur local → doublons).
+    const yearNow = new Date().getFullYear();
+    const maxSeq = invoicePayments.reduce((max, p) => {
+      const m = String(p.paymentNumber || '').match(new RegExp(`^PAY-${yearNow}-(\\d+)`));
+      return m ? Math.max(max, Number(m[1])) : max;
+    }, 0);
+    const seq = (maxSeq + 1).toString().padStart(4, '0');
+    const paymentNumber = paymentData.paymentNumber || `PAY-${yearNow}-${seq}-${id.replace(/-/g, '').slice(0, 4).toUpperCase()}`;
 
     const newPayment: InvoicePayment = {
       ...paymentData,
@@ -5958,19 +6046,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       created_by: newPayment.createdBy || null,
       created_at: newPayment.createdAt
     };
-    // Action unique : le règlement + la mise à jour des totaux voyagent ensemble,
-    // le worker ne valide que si les deux écritures cloud réussissent (rejeu sinon).
-    await queueSyncAction('UPSERT_INVOICE_PAYMENT', {
-      payment: dbPayment,
-      invoiceUpdate: targetInvoice ? buildDbInvoice({
-        ...targetInvoice,
-        status: computeInvoiceStatus(targetInvoice.totalAmount, newTotalPaid, targetInvoice.dueDate, targetInvoice.status),
-        amountPaid: newTotalPaid,
-        remainingAmount: Math.max(0, (targetInvoice.totalAmount || 0) - newTotalPaid),
-        paymentDate: newPayment.paymentDate,
-        updatedAt: now
-      }) : undefined
-    });
+    // Le serveur met à jour montant payé / reste / statut / date de paiement de la
+    // facture (trigger, incrément atomique) : aucun instantané local n'est envoyé.
+    await queueSyncAction('UPSERT_INVOICE_PAYMENT', { payment: dbPayment });
 
     return newPayment;
   };
@@ -5983,10 +6061,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
     if (payment) {
       const targetInvoice = invoices.find(i => i.id === payment.invoiceId);
-      let invoiceUpdate: any = undefined;
       if (targetInvoice) {
         const remainingPayments = nextPayments.filter(p => p.invoiceId === targetInvoice.id);
-        const totalPaid = remainingPayments.reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
+        // Même règle que le serveur (trigger) : on retire le montant du règlement
+        // supprimé, sans perdre un « déjà payé » saisi manuellement.
+        const totalPaid = Math.max(0, (Number(targetInvoice.amountPaid) || 0) - (Number(payment.amount) || 0));
         const newStatus = computeInvoiceStatus(targetInvoice.totalAmount, totalPaid, targetInvoice.dueDate, targetInvoice.status);
         const now = new Date().toISOString();
         const updatedInvoice: Invoice = {
@@ -6001,11 +6080,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
         const nextInvoices = invoices.map(i => i.id === targetInvoice.id ? updatedInvoice : i);
         setInvoices(nextInvoices);
         await db.invoices.setItem('data', nextInvoices);
-
-        invoiceUpdate = buildDbInvoice(updatedInvoice);
       }
 
-      await queueSyncAction('DELETE_INVOICE_PAYMENT', { id: paymentId, invoiceUpdate });
+      // Totaux de la facture recalculés côté serveur (trigger) : pas d'instantané envoyé.
+      await queueSyncAction('DELETE_INVOICE_PAYMENT', { id: paymentId });
     }
   };
 
