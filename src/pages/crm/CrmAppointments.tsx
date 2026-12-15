@@ -87,7 +87,11 @@ export function CrmAppointments() {
                     <strong>{new Date(appointment.scheduledAt).toLocaleString('fr-FR', { dateStyle: 'medium', timeStyle: 'short' })}</strong>
                     <span style={{ color: 'var(--color-text-muted)' }}>· {appointment.durationMinutes} min</span>
                   </div>
-                  {prospect.city && <div style={{ display: 'flex', gap: 7, alignItems: 'center', marginTop: 5, color: 'var(--color-text-muted)' }}><MapPin size={14} />{prospect.city}</div>}
+                  {(appointment.location || prospect.city) && (
+                    <div style={{ display: 'flex', gap: 7, alignItems: 'center', marginTop: 5, fontWeight: appointment.location ? 600 : 400, color: appointment.location ? 'inherit' : 'var(--color-text-muted)' }}>
+                      <MapPin size={14} />{appointment.location || prospect.city}
+                    </div>
+                  )}
                   {prospect.phone && <a href={`tel:${prospect.phone.replace(/[^\d+*#,;]/g, '')}`} style={{ display: 'inline-flex', gap: 7, alignItems: 'center', marginTop: 6 }}><Phone size={14} />{prospect.phone}</a>}
                 </div>
                 <span style={{ alignSelf: 'flex-start', borderRadius: 18, padding: '5px 11px', background: appointment.status === 'Effectué' ? '#ECFDF5' : appointment.status === 'Planifié' ? '#EFF6FF' : '#F1F5F9', color: appointment.status === 'Effectué' ? '#047857' : '#334155', fontWeight: 600, fontSize: 13 }}>

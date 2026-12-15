@@ -410,7 +410,7 @@ export interface Commission {
 export interface Prospect { id: string; prospectNumber: string; commercialId: string; serviceId?: string; categoryId?: string; type: 'Entreprise' | 'Particulier'; name: string; company?: string; phone?: string; email?: string; address?: string; city?: string; source?: string; interestLevel: 'Faible' | 'Moyen' | 'Élevé' | 'Très élevé'; budget: number; need?: string; comments?: string; status: 'Nouveau' | 'Premier contact' | 'Besoin identifié' | 'Rendez-vous' | 'Offre en préparation' | 'Négociation' | 'À convertir' | 'Converti' | 'Perdu'; responsibleId?: string; callCenterAssigneeId?: string; sentToCallCenterAt?: string; callbackDate?: string; convertedClientId?: string; createdAt: string; updatedAt: string; }
 export interface ProspectActivity { id: string; prospectId: string; type: 'Appel' | 'Email' | 'Visite' | 'Réunion' | 'Démonstration' | 'Compte rendu' | 'Autre'; description?: string; date: string; createdBy?: string; outcome?: string; durationSeconds?: number; }
 export interface ProspectFollowUp { id: string; prospectId: string; date: string; time?: string; priority: 'Basse' | 'Moyenne' | 'Haute' | 'Urgente'; observation?: string; status: 'En attente' | 'Terminée' | 'Annulée'; type?: 'Appel' | 'Relance'; assignedTo?: string; }
-export interface ProspectAppointment { id: string; prospectId: string; scheduledAt: string; durationMinutes: number; assignedTo?: string; createdBy?: string; status: 'Planifié' | 'Effectué' | 'Annulé' | 'Non honoré'; resultNotes?: string; createdAt: string; updatedAt: string; }
+export interface ProspectAppointment { id: string; prospectId: string; scheduledAt: string; durationMinutes: number; assignedTo?: string; createdBy?: string; status: 'Planifié' | 'Effectué' | 'Annulé' | 'Non honoré'; location?: string; resultNotes?: string; createdAt: string; updatedAt: string; }
 
 // Propriétaire d'un prospect : Commercial/Responsable (module Prospects) affecté.
 // Chaque Responsable ne voit que SES prospects (avant : tous les services).
@@ -1663,6 +1663,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
             assignedTo: a.assigned_to || undefined,
             createdBy: a.created_by,
             status: a.status,
+            location: a.location || undefined,
             resultNotes: a.result_notes || undefined,
             createdAt: a.created_at,
             updatedAt: a.updated_at

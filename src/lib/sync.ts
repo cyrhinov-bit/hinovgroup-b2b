@@ -2303,6 +2303,7 @@ async function processSyncQueueInner(): Promise<void> {
             assigned_to: isUuid(action.payload.assignedTo) ? action.payload.assignedTo : null,
             created_by: action.payload.createdBy,
             status: action.payload.status,
+            location: action.payload.location || null,
             result_notes: action.payload.resultNotes || null,
             created_at: action.payload.createdAt,
             updated_at: action.payload.updatedAt
@@ -2319,6 +2320,7 @@ async function processSyncQueueInner(): Promise<void> {
           if ('assignedTo' in data) mappedData.assigned_to = isUuid(data.assignedTo) ? data.assignedTo : null;
           if (data.status !== undefined) mappedData.status = data.status;
           if (data.resultNotes !== undefined) mappedData.result_notes = data.resultNotes || null;
+          if ('location' in data) mappedData.location = data.location || null;
           if (data.updatedAt !== undefined) mappedData.updated_at = data.updatedAt;
           const { error, data: affectedRows } = await supabase.from('crm_appointments').update(mappedData).eq('id', id).select('id');
           if (error) console.error('[Sync] UPDATE_CRM_APPOINTMENT échoué :', error.message);
