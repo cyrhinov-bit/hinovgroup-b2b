@@ -86,7 +86,9 @@ const mergeKeepChildren = <T extends { id: string }>(
 // Ids d'entités ayant une action en file, en erreur ou archivée : jamais élaguées
 // (création pas encore envoyée) ni écrasées par l'état serveur (plus ancien).
 const payloadEntityIds = (p: any): string[] =>
-  [p?.id, p?.invoice?.id, p?.payment?.id, p?.quote?.id].filter((x: any) => x !== undefined && x !== null && x !== '').map(String);
+  // prospectId / clientId : conversion de prospect en attente (le client créé
+  // localement ne doit pas être élagué tant que la conversion n'est pas passée).
+  [p?.id, p?.invoice?.id, p?.payment?.id, p?.quote?.id, p?.prospectId, p?.clientId].filter((x: any) => x !== undefined && x !== null && x !== '').map(String);
 const getAllPendingEntityIds = async (): Promise<Set<string>> => {
   const out = new Set<string>();
   try {
@@ -408,17 +410,25 @@ export interface Commission {
 export interface Prospect { id: string; prospectNumber: string; commercialId: string; serviceId?: string; categoryId?: string; type: 'Entreprise' | 'Particulier'; name: string; company?: string; phone?: string; email?: string; address?: string; city?: string; source?: string; interestLevel: 'Faible' | 'Moyen' | 'Élevé' | 'Très élevé'; budget: number; need?: string; comments?: string; status: 'Nouveau' | 'Premier contact' | 'Besoin identifié' | 'Rendez-vous' | 'Offre en préparation' | 'Négociation' | 'À convertir' | 'Converti' | 'Perdu'; responsibleId?: string; callCenterAssigneeId?: string; convertedClientId?: string; createdAt: string; updatedAt: string; }
 export interface ProspectActivity { id: string; prospectId: string; type: 'Appel' | 'Email' | 'Visite' | 'Réunion' | 'Démonstration' | 'Compte rendu' | 'Autre'; description?: string; date: string; createdBy?: string; outcome?: string; durationSeconds?: number; }
 export interface ProspectFollowUp { id: string; prospectId: string; date: string; time?: string; priority: 'Basse' | 'Moyenne' | 'Haute' | 'Urgente'; observation?: string; status: 'En attente' | 'Terminée' | 'Annulée'; type?: 'Appel' | 'Relance'; assignedTo?: string; }
-export interface ProspectAppointment { id: string; prospectId: string; scheduledAt: string; durationMinutes: number; assignedTo: string; createdBy: string; status: 'Planifié' | 'Effectué' | 'Annulé' | 'Non honoré'; resultNotes?: string; createdAt: string; updatedAt: string; }
+export interface ProspectAppointment { id: string; prospectId: string; scheduledAt: string; durationMinutes: number; assignedTo?: string; createdBy?: string; status: 'Planifié' | 'Effectué' | 'Annulé' | 'Non honoré'; resultNotes?: string; createdAt: string; updatedAt: string; }
 
+// Propriétaire d'un prospect : Commercial/Responsable (module Prospects) affecté.
+// Chaque Responsable ne voit que SES prospects (avant : tous les services).
+export function isProspectOwner(user: User | null | undefined, prospect: Prospect): boolean {
+  if (!user) return false;
+  return ['Commercial', 'Responsable'].includes(user.role)
+    && user.crmProspectsEnabled === true
+    && (prospect.commercialId === user.id || prospect.responsibleId === user.id);
+}
+
+// Même règle que le serveur (crm_can_access_prospect) :
+// - propriétaire ; - Call Center : tous les prospects ;
+// - module Rendez-vous : prospects ayant un rendez-vous (sélection faite par le serveur).
 function canUserAccessProspect(user: User | null | undefined, prospect: Prospect): boolean {
   if (!user) return false;
-  if (user.role === 'Responsable' && user.crmProspectsEnabled === true) return true;
-  if (user.role === 'Commercial' && user.crmProspectsEnabled === true && (
-    prospect.commercialId === user.id || prospect.responsibleId === user.id
-  )) return true;
-  return isCrmUserModuleRole(user.role)
-    && (user.crmCallCenterEnabled === true || user.crmAppointmentsEnabled === true)
-    && prospect.callCenterAssigneeId === user.id;
+  if (isProspectOwner(user, prospect)) return true;
+  if (!isCrmUserModuleRole(user.role)) return false;
+  return user.crmCallCenterEnabled === true || user.crmAppointmentsEnabled === true;
 }
 export interface AppSettings { companyName: string; companyLogo: string; companyAddress: string; companySiret: string; companyTva: string; defaultTerms: string; headerLogoBase64?: string; companyStampBase64?: string; defaultValidity?: number; siteUrl?: string; commissionRate?: number; companyCapital?: string; companyPhone?: string; companyEmail?: string; bankIban?: string; }
 
@@ -1605,7 +1615,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           const merged = mergeData(cachedInstallments, parsedInstallments);
           setInstallments(merged); await db.installments.setItem('data', merged);
         }
-        if (prospectsData && prospectsData.length > 0) {
+        if (Array.isArray(prospectsData)) {
           const parsedProspects: Prospect[] = prospectsData.map((p: any) => ({
             id: p.id, prospectNumber: p.prospect_number, commercialId: p.commercial_id, serviceId: p.service_id, categoryId: p.category_id,
             type: p.type, name: p.name, company: p.company, phone: p.phone, email: p.email, address: p.address, city: p.city,
@@ -1616,26 +1626,26 @@ export function AppProvider({ children }: { children: ReactNode }) {
             createdAt: p.created_at, updatedAt: p.updated_at
           }));
           const merged: Prospect[] = canAccessProspects
-            ? mergeData<Prospect>(cachedProspects, parsedProspects).filter(prospect => canUserAccessProspect(currentUser, prospect))
+            ? reconcilePull<Prospect>(cachedProspects, parsedProspects).filter(prospect => canUserAccessProspect(currentUser, prospect))
             : [];
           accessibleProspectIds = new Set(merged.map(prospect => prospect.id));
           setProspects(merged); await db.prospects.setItem('data', merged);
         }
-        if (prospectActivitiesData && prospectActivitiesData.length > 0) {
+        if (Array.isArray(prospectActivitiesData)) {
           const parsedActivities: ProspectActivity[] = prospectActivitiesData.map((a: any) => ({
             id: a.id, prospectId: a.prospect_id, type: a.type, description: a.description, date: a.date,
             createdBy: a.created_by, outcome: a.outcome || undefined, durationSeconds: a.duration_seconds ?? undefined
           }));
-          const merged = mergeData<ProspectActivity>(cachedProspectActivities, parsedActivities)
+          const merged = reconcilePull<ProspectActivity>(cachedProspectActivities, parsedActivities)
             .filter(activity => accessibleProspectIds.has(activity.prospectId));
           setProspectActivities(merged); await db.prospectActivities.setItem('data', merged);
         }
-        if (prospectFollowUpsData && prospectFollowUpsData.length > 0) {
+        if (Array.isArray(prospectFollowUpsData)) {
           const parsedFollowUps: ProspectFollowUp[] = prospectFollowUpsData.map((f: any) => ({
             id: f.id, prospectId: f.prospect_id, date: f.date, time: f.time, priority: f.priority,
             observation: f.observation, status: f.status, type: f.type || 'Relance', assignedTo: f.assigned_to || undefined
           }));
-          const merged = mergeData<ProspectFollowUp>(cachedProspectFollowUps, parsedFollowUps)
+          const merged = reconcilePull<ProspectFollowUp>(cachedProspectFollowUps, parsedFollowUps)
             .filter(followUp => accessibleProspectIds.has(followUp.prospectId));
           setProspectFollowUps(merged); await db.prospectFollowUps.setItem('data', merged);
         }
@@ -1645,7 +1655,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
             prospectId: a.prospect_id,
             scheduledAt: a.scheduled_at,
             durationMinutes: a.duration_minutes,
-            assignedTo: a.assigned_to,
+            assignedTo: a.assigned_to || undefined,
             createdBy: a.created_by,
             status: a.status,
             resultNotes: a.result_notes || undefined,

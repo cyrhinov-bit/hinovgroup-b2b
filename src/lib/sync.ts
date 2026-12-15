@@ -699,7 +699,7 @@ export const isUniqueViolationError = (err: any): boolean => {
 interface UniqueFieldRepair {
   table: string;
   field: string;
-  storeKey: 'crmPrestations' | 'crmArticles' | 'crmMaintenance' | 'crmCommissions' | 'quotes';
+  storeKey: 'crmPrestations' | 'crmArticles' | 'crmMaintenance' | 'crmCommissions' | 'quotes' | 'prospects';
 }
 const withUniqueRepairSuffix = (base: string): string => {
   const root = String(base || '').split('-bis')[0] || 'REF';
@@ -2116,7 +2116,7 @@ async function processSyncQueueInner(): Promise<void> {
           break;
         }
         case 'INSERT_PROSPECT': {
-          const { error } = await supabase.from('prospects').upsert([{
+          const prospectRow = {
             id: action.payload.id,
             prospect_number: action.payload.prospectNumber,
             commercial_id: isUuid(action.payload.commercialId) ? action.payload.commercialId : null,
@@ -2138,7 +2138,15 @@ async function processSyncQueueInner(): Promise<void> {
             responsible_id: isUuid(action.payload.responsibleId) ? action.payload.responsibleId : null,
             call_center_assignee_id: isUuid(action.payload.callCenterAssigneeId) ? action.payload.callCenterAssigneeId : null,
             converted_client_id: isUuid(action.payload.convertedClientId) ? action.payload.convertedClientId : null
-          }], { onConflict: 'id' });
+          };
+          let { error } = await supabase.from('prospects').upsert([prospectRow], { onConflict: 'id' });
+          if (error && isUniqueViolationError(error) && prospectRow.prospect_number) {
+            // Numéro déjà pris (autre poste) : régénéré une fois + report local.
+            const repaired = `${String(prospectRow.prospect_number).split('-R')[0]}-R${Math.floor(1000 + Math.random() * 9000)}`;
+            const retry = await supabase.from('prospects').upsert([{ ...prospectRow, prospect_number: repaired }], { onConflict: 'id' });
+            error = retry.error;
+            if (!error) await backfillLocalUniqueField('prospects', prospectRow.id, 'prospectNumber', repaired);
+          }
           if (error) console.error('[Sync] INSERT_PROSPECT échoué :', error.message);
           success = checkResult(error);
           break;
@@ -2159,11 +2167,13 @@ async function processSyncQueueInner(): Promise<void> {
           if (updateData.need !== undefined) mappedData.need = updateData.need;
           if (updateData.comments !== undefined) mappedData.comments = updateData.comments;
           if (updateData.status !== undefined) mappedData.status = updateData.status;
-          if (updateData.categoryId !== undefined) mappedData.category_id = isUuid(updateData.categoryId) ? updateData.categoryId : null;
+          // Champs nullables : la PRÉSENCE de la clé suffit (« Non affecté » = undefined/'' → null).
+          // Avant, une valeur vidée n'était jamais envoyée et revenait au pull suivant.
+          if ('categoryId' in updateData) mappedData.category_id = isUuid(updateData.categoryId) ? updateData.categoryId : null;
           if (updateData.commercialId !== undefined) mappedData.commercial_id = isUuid(updateData.commercialId) ? updateData.commercialId : null;
-          if (updateData.serviceId !== undefined) mappedData.service_id = isUuid(updateData.serviceId) ? updateData.serviceId : null;
-          if (updateData.responsibleId !== undefined) mappedData.responsible_id = isUuid(updateData.responsibleId) ? updateData.responsibleId : null;
-          if (updateData.callCenterAssigneeId !== undefined) mappedData.call_center_assignee_id = isUuid(updateData.callCenterAssigneeId) ? updateData.callCenterAssigneeId : null;
+          if ('serviceId' in updateData) mappedData.service_id = isUuid(updateData.serviceId) ? updateData.serviceId : null;
+          if ('responsibleId' in updateData) mappedData.responsible_id = isUuid(updateData.responsibleId) ? updateData.responsibleId : null;
+          if ('callCenterAssigneeId' in updateData) mappedData.call_center_assignee_id = isUuid(updateData.callCenterAssigneeId) ? updateData.callCenterAssigneeId : null;
           if (updateData.convertedClientId !== undefined) mappedData.converted_client_id = isUuid(updateData.convertedClientId) ? updateData.convertedClientId : null;
           if (updateData.updated_at !== undefined) mappedData.updated_at = updateData.updated_at;
           const { error, data: affectedRows } = await supabase.from('prospects').update(mappedData).eq('id', id).select('id');
@@ -2247,7 +2257,7 @@ async function processSyncQueueInner(): Promise<void> {
             prospect_id: action.payload.prospectId,
             scheduled_at: action.payload.scheduledAt,
             duration_minutes: action.payload.durationMinutes,
-            assigned_to: action.payload.assignedTo,
+            assigned_to: isUuid(action.payload.assignedTo) ? action.payload.assignedTo : null,
             created_by: action.payload.createdBy,
             status: action.payload.status,
             result_notes: action.payload.resultNotes || null,
@@ -2263,7 +2273,7 @@ async function processSyncQueueInner(): Promise<void> {
           const mappedData: Record<string, unknown> = {};
           if (data.scheduledAt !== undefined) mappedData.scheduled_at = data.scheduledAt;
           if (data.durationMinutes !== undefined) mappedData.duration_minutes = data.durationMinutes;
-          if (data.assignedTo !== undefined) mappedData.assigned_to = data.assignedTo;
+          if ('assignedTo' in data) mappedData.assigned_to = isUuid(data.assignedTo) ? data.assignedTo : null;
           if (data.status !== undefined) mappedData.status = data.status;
           if (data.resultNotes !== undefined) mappedData.result_notes = data.resultNotes || null;
           if (data.updatedAt !== undefined) mappedData.updated_at = data.updatedAt;

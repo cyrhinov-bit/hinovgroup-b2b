@@ -3,7 +3,7 @@ import { Pencil, Plus, Search, Trash2, UserRoundCheck } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { v4 as uuidv4 } from 'uuid';
 import { useAuth } from '../../context/AuthContext';
-import { useAppContext, type Prospect } from '../../context/AppContext';
+import { useAppContext, isProspectOwner, type Prospect } from '../../context/AppContext';
 
 type ProspectDraft = Omit<Prospect, 'id' | 'prospectNumber' | 'createdAt' | 'updatedAt' | 'commercialId'>;
 
@@ -32,27 +32,26 @@ const prospectStatuses: Prospect['status'][] = [
 
 export function CrmProspects() {
   const { currentUser } = useAuth();
-  const { prospects, users, addProspect, updateProspect, deleteProspect, convertProspect } = useAppContext();
+  const { prospects, addProspect, updateProspect, deleteProspect, convertProspect } = useAppContext();
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState('TOUS');
   const [showForm, setShowForm] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draft, setDraft] = useState<ProspectDraft>(emptyDraft);
   const [convertingId, setConvertingId] = useState<string | null>(null);
-  const callCenterUsers = users.filter(
-    user => user.crmCallCenterEnabled === true
-      && user.active !== false
-  );
 
   const filteredProspects = useMemo(() => {
     const normalizedQuery = query.trim().toLowerCase();
+    // Chaque Responsable ne gère que SES prospects. Ceux reçus via l'agenda
+    // (module Rendez-vous) ou le Call Center n'apparaissent pas ici.
     return prospects
+      .filter(prospect => isProspectOwner(currentUser, prospect))
       .filter(prospect => statusFilter === 'TOUS' || prospect.status === statusFilter)
       .filter(prospect => !normalizedQuery || [
         prospect.prospectNumber, prospect.name, prospect.company, prospect.phone, prospect.email,
       ].some(value => value?.toLowerCase().includes(normalizedQuery)))
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  }, [prospects, query, statusFilter]);
+  }, [prospects, query, statusFilter, currentUser]);
 
   const resetForm = () => {
     setDraft(emptyDraft());
@@ -98,12 +97,20 @@ export function CrmProspects() {
 
     const now = new Date().toISOString();
     const existing = prospects.find(prospect => prospect.id === editingId);
+    const id = existing?.id || uuidv4();
     const prospect: Prospect = {
       ...draft,
-      id: existing?.id || uuidv4(),
-      prospectNumber: existing?.prospectNumber || `P-${new Date().getFullYear()}-${String(Date.now()).slice(-6)}`,
+      id,
+      // Suffixe tiré de l'UUID : l'ancien suffixe (6 derniers chiffres de l'horodatage)
+      // pouvait produire des doublons de numéro.
+      prospectNumber: existing?.prospectNumber || `P-${new Date().getFullYear()}-${id.replace(/-/g, '').slice(0, 8).toUpperCase()}`,
       commercialId: existing?.commercialId || currentUser?.id || '',
-      responsibleId: draft.responsibleId || currentUser?.id || undefined,
+      // En modification, le responsable d'origine est conservé.
+      responsibleId: existing
+        ? (existing.responsibleId || undefined)
+        : (draft.responsibleId || currentUser?.id || undefined),
+      serviceId: existing ? existing.serviceId : (currentUser?.serviceId || undefined),
+      callCenterAssigneeId: existing?.callCenterAssigneeId || undefined,
       createdAt: existing?.createdAt || now,
       updatedAt: now,
     };
@@ -217,12 +224,6 @@ export function CrmProspects() {
             <label>Budget estimé
               <input className="table-input" type="number" min="0" value={draft.budget || 0} onChange={event => setDraft({ ...draft, budget: Number(event.target.value) || 0 })} />
             </label>
-            <label>Affecter au Call Center
-              <select className="table-input" value={draft.callCenterAssigneeId || ''} onChange={event => setDraft({ ...draft, callCenterAssigneeId: event.target.value || undefined })}>
-                <option value="">Non affecté</option>
-                {callCenterUsers.map(user => <option key={user.id} value={user.id}>{user.name} ({user.role})</option>)}
-              </select>
-            </label>
             <label>Besoin identifié
               <input className="table-input" value={draft.need || ''} onChange={event => setDraft({ ...draft, need: event.target.value })} />
             </label>
@@ -243,7 +244,7 @@ export function CrmProspects() {
         </div>
         <div className="table-responsive">
           <table className="data-table">
-            <thead><tr><th>Prospect</th><th>Contact</th><th>Intérêt</th><th>Statut</th><th>Call Center</th><th>Conversion</th><th>Actions</th></tr></thead>
+            <thead><tr><th>Prospect</th><th>Contact</th><th>Intérêt</th><th>Statut</th><th>Conversion</th><th>Actions</th></tr></thead>
             <tbody>
               {filteredProspects.map(prospect => (
                 <tr key={prospect.id}>
@@ -251,7 +252,6 @@ export function CrmProspects() {
                   <td>{prospect.phone || '—'}<div style={{ color: 'var(--color-text-muted)', fontSize: 12 }}>{prospect.email || ''}</div></td>
                   <td>{prospect.interestLevel}</td>
                   <td>{prospect.status}</td>
-                  <td>{users.find(user => user.id === prospect.callCenterAssigneeId)?.name || 'Non affecté'}</td>
                   <td>
                     <button
                       type="button"
@@ -277,7 +277,7 @@ export function CrmProspects() {
                   </td>
                 </tr>
               ))}
-              {filteredProspects.length === 0 && <tr><td colSpan={7} style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-muted)' }}>Aucun prospect trouvé.</td></tr>}
+              {filteredProspects.length === 0 && <tr><td colSpan={6} style={{ textAlign: 'center', padding: 32, color: 'var(--color-text-muted)' }}>Aucun prospect trouvé.</td></tr>}
             </tbody>
           </table>
         </div>

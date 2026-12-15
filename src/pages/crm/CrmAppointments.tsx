@@ -74,7 +74,7 @@ export function CrmAppointments() {
         {filteredAppointments.map(appointment => {
           const prospect = prospects.find(item => item.id === appointment.prospectId);
           if (!prospect) return null;
-          const assignedName = users.find(user => user.id === appointment.assignedTo)?.name || 'Non assigné';
+          const plannerName = users.find(user => user.id === appointment.createdBy)?.name || 'Call Center';
           const isSaving = savingId === appointment.id;
           return (
             <article key={appointment.id} className="card" style={{ padding: 18 }}>
@@ -94,7 +94,7 @@ export function CrmAppointments() {
                   {appointment.status}
                 </span>
               </div>
-              <div style={{ marginTop: 10, fontSize: 13, color: 'var(--color-text-muted)' }}>Responsable : {assignedName}</div>
+              <div style={{ marginTop: 10, fontSize: 13, color: 'var(--color-text-muted)' }}>Planifié par : {plannerName}</div>
               <label style={{ display: 'block', marginTop: 12 }}>Compte rendu
                 <textarea
                   className="table-input"

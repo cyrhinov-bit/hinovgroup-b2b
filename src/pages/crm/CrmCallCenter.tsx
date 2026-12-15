@@ -14,7 +14,7 @@ export function CrmCallCenter() {
   const { currentUser } = useAuth();
   const {
     prospects, prospectActivities, prospectFollowUps, crmAppointments, users,
-    addProspectActivity, addProspectFollowUp, updateProspect, addCrmAppointment, updateCrmAppointment,
+    addProspectActivity, addProspectFollowUp, updateProspectFollowUp, updateProspect, addCrmAppointment, updateCrmAppointment,
   } = useAppContext();
   const [query, setQuery] = useState('');
   const [selectedProspectId, setSelectedProspectId] = useState<string | null>(null);
@@ -115,7 +115,9 @@ export function CrmCallCenter() {
           prospectId: selectedProspect.id,
           scheduledAt: scheduledAt.toISOString(),
           durationMinutes: appointmentDuration,
-          assignedTo: currentUser.id,
+          // Aucun utilisateur choisi : le RDV est transmis au module Rendez-vous,
+          // visible par tous ceux qui y ont accès.
+          assignedTo: undefined,
           createdBy: currentUser.id,
           status: 'Planifié',
           resultNotes: note.trim() || undefined,
@@ -152,6 +154,16 @@ export function CrmCallCenter() {
     }
   };
 
+  const closeFollowUp = async (followUp: ProspectFollowUp, status: ProspectFollowUp['status']) => {
+    try {
+      await updateProspectFollowUp(followUp.id, { status });
+      toast.success(status === 'Terminée' ? 'Rappel marqué comme effectué.' : 'Rappel annulé.');
+    } catch (error) {
+      console.error('Erreur mise à jour rappel:', error);
+      toast.error('Impossible de mettre à jour ce rappel.');
+    }
+  };
+
   const pendingFollowUps = prospectFollowUps.filter(item => item.status === 'En attente');
   const assignedCallCenterName = (id?: string) => users.find(user => user.id === id)?.name || 'Call Center';
 
@@ -160,7 +172,7 @@ export function CrmCallCenter() {
       <div style={{ marginBottom: 20 }}>
         <h1 style={{ margin: 0 }}>Call Center</h1>
         <p style={{ margin: '6px 0 0', color: 'var(--color-text-muted)' }}>
-          Appelez les prospects qui vous sont affectés, consignez les résultats et organisez les rappels.
+          Appelez les prospects de l’entreprise, consignez les résultats et organisez les rappels.
         </p>
       </div>
 
@@ -205,7 +217,13 @@ export function CrmCallCenter() {
                 </div>
                 {prospect.email && <div>{prospect.email}</div>}
                 <div>Statut : <strong>{prospect.status}</strong></div>
-                {nextFollowUp && <div style={{ color: '#B45309', display: 'flex', alignItems: 'center', gap: 5 }}><Clock3 size={14} />Rappel : {nextFollowUp.date} {nextFollowUp.time || ''}</div>}
+                {nextFollowUp && (
+                  <div style={{ color: '#B45309', display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                    <Clock3 size={14} />Rappel : {nextFollowUp.date} {nextFollowUp.time || ''}
+                    <button type="button" className="btn btn-secondary" style={{ padding: '2px 8px', fontSize: 12 }} onClick={() => void closeFollowUp(nextFollowUp, 'Terminée')}>Fait</button>
+                    <button type="button" className="btn btn-secondary" style={{ padding: '2px 8px', fontSize: 12 }} onClick={() => void closeFollowUp(nextFollowUp, 'Annulée')}>Annuler</button>
+                  </div>
+                )}
                 {appointment && <div style={{ color: '#6D28D9', display: 'flex', alignItems: 'center', gap: 5 }}><CalendarPlus size={14} />RDV : {new Date(appointment.scheduledAt).toLocaleString('fr-FR')}</div>}
               </div>
 
@@ -249,7 +267,7 @@ export function CrmCallCenter() {
             </article>
           );
         })}
-        {filteredProspects.length === 0 && <div className="card" style={{ padding: 32, textAlign: 'center', color: 'var(--color-text-muted)' }}>Aucun prospect ne vous est actuellement affecté.</div>}
+        {filteredProspects.length === 0 && <div className="card" style={{ padding: 32, textAlign: 'center', color: 'var(--color-text-muted)' }}>Aucun prospect à traiter.</div>}
       </div>
 
       {mode && selectedProspect && (
