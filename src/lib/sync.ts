@@ -139,15 +139,8 @@ async function fetchServerProductIds(force = false): Promise<Set<string> | null>
   const now = Date.now();
   if (!force && serverProductIdsCache && now - serverProductIdsCache.at < 60_000) return serverProductIdsCache.ids;
   try {
-    const ids = new Set<string>();
-    const PAGE = 1000;
-    for (let guard = 0; guard < 50; guard++) {
-      const { data, error } = await supabase.from('pos_products').select('id').range(ids.size, ids.size + PAGE - 1);
-      if (error) return null;
-      const rows = (data || []) as any[];
-      for (const r of rows) if (r?.id) ids.add(String(r.id));
-      if (rows.length < PAGE) break;
-    }
+    const rows = await fetchAllRemoteRows('pos_products', 'id');
+    const ids = new Set<string>(rows.map((r: any) => String(r.id)));
     serverProductIdsCache = { at: now, ids };
     return ids;
   } catch {
@@ -170,21 +163,134 @@ function sanitizeSaleLines<T extends { product_id?: string | null; description?:
   });
   return { lines, neutralized };
 }
-// CORRIGÉ : lecture paginée des IDs distants (PostgREST limite à 1000 lignes).
-// Sans pagination, la réconciliation croit à tort que tout id >1000 est manquant
-// et repousse en masse.
-async function fetchAllRemoteIds(table: string): Promise<Set<string>> {
-  const ids = new Set<string>();
+// Lecture paginée STABLE (PostgREST limite à 1000 lignes) : tri par id sur
+// TOUTES les pages. Sans ordre, Postgres ne garantit pas l'ordre entre deux
+// requêtes .range() : des lignes étaient sautées ou lues deux fois, et la
+// réconciliation croyait des ventes absentes (re-push + double décrément).
+async function fetchAllRemoteRows(table: string, select: string): Promise<any[]> {
+  const out: any[] = [];
   const PAGE = 1000;
-  for (let guard = 0; guard < 100; guard++) {
-    const { data, error } = await supabase.from(table).select('id').range(ids.size, ids.size + PAGE - 1);
+  for (let page = 0; page < 200; page++) {
+    const from = page * PAGE;
+    const { data, error } = await supabase.from(table).select(select).order('id', { ascending: true }).range(from, from + PAGE - 1);
     if (error) throw new Error(`[NetworkError] ${error.message}`);
     const rows = (data || []) as any[];
-    for (const r of rows) if (r?.id) ids.add(String(r.id));
+    out.push(...rows);
     if (rows.length < PAGE) break;
   }
-  return ids;
+  return out;
 }
+async function fetchAllRemoteIds(table: string): Promise<Set<string>> {
+  const rows = await fetchAllRemoteRows(table, 'id');
+  return new Set(rows.filter((r: any) => r?.id).map((r: any) => String(r.id)));
+}
+
+// ─── Stock serveur idempotent ───────────────────────────────────────────────
+// Tout mouvement de stock serveur passe par apply_pos_stock_delta(op_id, …) :
+// un même op_id n'est appliqué qu'une fois (rejeu, timeout, multi-onglets,
+// réconciliation). Plus aucune quantité absolue n'est poussée vers le serveur.
+// Repli sur increment_pos_stock (non idempotent) si la migration
+// 20261215120000_pos_sync_hardening n'est pas encore déployée.
+let stockLedgerAvailable: boolean | null = null;
+export const applyServerStockDelta = async (
+  opId: string,
+  productId: string | null | undefined,
+  delta: number,
+  magasinId?: string | null
+): Promise<{ error: any }> => {
+  const d = Number(delta);
+  if (!opId || !productId || !isUuid(productId) || !Number.isFinite(d) || d === 0) return { error: null };
+  if (stockLedgerAvailable !== false) {
+    const { error } = await supabase.rpc('apply_pos_stock_delta', {
+      p_op_id: opId,
+      p_product_id: productId,
+      p_delta: d,
+      p_magasin_id: magasinId && isUuid(magasinId) ? magasinId : null,
+    });
+    if (!error) {
+      stockLedgerAvailable = true;
+      return { error: null };
+    }
+    const code = String(error.code || '');
+    if (code !== '42883' && code !== 'PGRST202') return { error };
+    stockLedgerAvailable = false;
+    console.warn('[Sync] apply_pos_stock_delta absent (migration non déployée) : repli increment_pos_stock non idempotent.');
+  }
+  const { error } = await supabase.rpc('increment_pos_stock', { p_product_id: productId, p_delta: d });
+  return { error };
+};
+
+// ─── Pierres tombales des purges POS ────────────────────────────────────────
+// Une purge (historique ou période) est enregistrée côté serveur dans
+// pos_purges. Chaque poste l'applique à son cache et ne repousse plus jamais
+// une vente/retour/session couverte (sinon : ventes ressuscitées + stock
+// décrémenté une seconde fois depuis un autre poste).
+export const DEFAULT_POS_MAGASIN_ID = '00000000-0000-0000-0000-000000000001';
+export interface PosPurge {
+  id: string;
+  startDate: string | null;
+  endDate: string | null;
+  magasinId: string | null;
+  tz: string;
+  createdAt: string;
+}
+let purgesCache: { at: number; list: PosPurge[] } | null = null;
+export const fetchPosPurges = async (force = false): Promise<PosPurge[]> => {
+  const now = Date.now();
+  if (!force && purgesCache && now - purgesCache.at < 60_000) return purgesCache.list;
+  try {
+    const { data, error } = await supabase.from('pos_purges').select('id,start_date,end_date,magasin_id,tz,created_at');
+    if (error) return purgesCache?.list || [];
+    const list: PosPurge[] = ((data || []) as any[]).map(p => ({
+      id: p.id,
+      startDate: p.start_date || null,
+      endDate: p.end_date || null,
+      magasinId: p.magasin_id || null,
+      tz: p.tz || 'UTC',
+      createdAt: p.created_at,
+    }));
+    purgesCache = { at: now, list };
+    return list;
+  } catch {
+    return purgesCache?.list || [];
+  }
+};
+export const localTimeZone = (): string => {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  } catch {
+    return 'UTC';
+  }
+};
+const dayKeyInTz = (iso: string, tz: string): string => {
+  try {
+    return new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(iso));
+  } catch {
+    return String(iso).slice(0, 10);
+  }
+};
+// Marge anti-décalage d'horloge : un élément créé dans les 10 min précédant la
+// purge n'est PAS considéré couvert (mieux vaut un doublon à repurger qu'une
+// vente réelle perdue à cause d'une horloge de poste en retard).
+const PURGE_CLOCK_MARGIN_MS = 10 * 60 * 1000;
+export const isCoveredByPurge = (
+  dateIso: string | undefined | null,
+  magasinId: string | undefined | null,
+  purges: PosPurge[]
+): boolean => {
+  if (!dateIso || purges.length === 0) return false;
+  const t = Date.parse(dateIso);
+  if (!Number.isFinite(t)) return false;
+  return purges.some(p => {
+    const purgedAt = Date.parse(p.createdAt);
+    if (!Number.isFinite(purgedAt) || t > purgedAt - PURGE_CLOCK_MARGIN_MS) return false;
+    if (p.magasinId && (magasinId || DEFAULT_POS_MAGASIN_ID) !== p.magasinId) return false;
+    const day = dayKeyInTz(dateIso, p.tz || 'UTC');
+    if (p.startDate && day < p.startDate) return false;
+    if (p.endDate && day > p.endDate) return false;
+    return true;
+  });
+};
 // Résout un productId local (legacy / fantôme remappé) vers l'UUID serveur.
 const resolveReconciledProductId = (raw?: string | null, reference?: string | null): string | null => {
   const remapped = remapProductId(raw ?? undefined);
@@ -253,6 +359,217 @@ async function upsertSaleLinesResilient(p_lines: any[]): Promise<{ ok: boolean; 
   return { ok, neutralized, errors };
 }
 
+// ─── Envoi d'une vente / d'un retour POS (chemin UNIQUE) ────────────────────
+// Partagé par la file et la réconciliation : avant, les deux chemins
+// divergeaient (cost_price, magasin, champs de retour, stock).
+const throwIfTransient = (err: any) => {
+  if (!err) return;
+  if (isAuthError(err)) throw new Error(`[AuthError] ${err.message}`);
+  if (isNetworkOrTransientError(err)) throw new Error(`[NetworkError] ${err.message}`);
+};
+
+export const mapPosTransactionForServer = (txData: any) => {
+  const txId = txData.id || uuidv4();
+  const p_transaction: any = {
+    id: txId,
+    transaction_number: txData.transactionNumber,
+    cashier_id: isUuid(txData.cashierId) ? txData.cashierId : null,
+    session_id: isUuid(txData.sessionId) ? txData.sessionId : null,
+    magasin_id: isUuid(txData.magasinId) ? txData.magasinId : null,
+    date: txData.date,
+    subtotal: Number(txData.subtotal) || 0,
+    discount_amount: Number(txData.discountAmount) || 0,
+    total: Number(txData.total) || 0,
+    status: txData.status || 'Validée'
+  };
+  const p_lines = (txData.lines || []).map((l: any) => ({
+    id: l.id || uuidv4(),
+    transaction_id: txId,
+    product_id: resolveReconciledProductId(l.productId ?? l.product_id, l.reference),
+    description: l.description || l.name || l.product_name || 'Article',
+    quantity: Number(l.quantity) || 1,
+    unit_price: Number(l.unitPrice ?? l.unit_price ?? 0),
+    discount_percent: Number(l.discountPercent ?? l.discount_percent ?? 0),
+    discount_amount: Number(l.discountAmount ?? l.discount_amount ?? 0),
+    total: Number(l.total ?? (Number(l.quantity || 1) * Number(l.unitPrice ?? l.unit_price ?? 0))),
+    cost_price: Number(l.costPrice ?? l.cost_price ?? 0)
+  }));
+  const p_payments = (txData.payments || []).map((p: any) => ({
+    id: p.id || uuidv4(),
+    transaction_id: txId,
+    method: p.method || 'Espèces',
+    amount: Number(p.amount ?? p_transaction.total),
+    reference: p.reference || null
+  }));
+  return { p_transaction, p_lines, p_payments };
+};
+
+/** Pousse une vente (RPC atomique, repli résilient). Lève [NetworkError]/[AuthError] sur erreur transitoire. */
+export async function syncPosTransactionToServer(txData: any): Promise<{ ok: boolean; neutralized: string[] }> {
+  const { p_transaction, p_lines, p_payments } = mapPosTransactionForServer(txData);
+  const neutralized: string[] = [];
+
+  // Garde B7 : produits inconnus du serveur détachés AVANT le RPC (sinon la FK
+  // fait échouer toute la vente).
+  try {
+    const serverIds = await fetchServerProductIds();
+    if (serverIds) {
+      const s = sanitizeSaleLines(p_lines, serverIds);
+      if (s.neutralized.length > 0) {
+        neutralized.push(...s.neutralized);
+        p_lines.splice(0, p_lines.length, ...s.lines);
+        console.warn('[Sync] Produits inconnus détachés avant envoi (vente préservée) :', s.neutralized.join(', '));
+      }
+    }
+  } catch { /* catalogue injoignable : le repli résilient prendra le relais */ }
+
+  const { error } = await supabase.rpc('process_pos_transaction', {
+    p_transaction, p_lines, p_payments, p_stock_entry: null, p_stock_entry_lines: null
+  });
+  if (!error) return { ok: true, neutralized };
+  throwIfTransient(error);
+  console.warn('[Sync] RPC process_pos_transaction échoué, repli sur insertion directe :', error.message);
+
+  // Repli. Si l'entête existe déjà (rejeu), on ne la réécrit pas (un statut
+  // Annulée/Retournée posé depuis ne doit pas redevenir Validée) et on ne
+  // décrémente pas le stock des lignes legacy (sans journal).
+  let txPreExists = false;
+  {
+    const { data: preTx, error: preErr } = await supabase.from('pos_transactions').select('id').eq('id', p_transaction.id).maybeSingle();
+    throwIfTransient(preErr);
+    txPreExists = !!preTx;
+  }
+  if (!txPreExists) {
+    let header: any = { ...p_transaction };
+    let { error: txErr } = await supabase.from('pos_transactions').insert([header]);
+    if (txErr && isForeignKeyError(txErr) && header.magasin_id) {
+      header = { ...header, magasin_id: null };
+      ({ error: txErr } = await supabase.from('pos_transactions').insert([header]));
+    }
+    if (txErr && isUniqueViolationError(txErr) && /transaction_number/i.test(`${txErr.message} ${txErr.details || ''}`)) {
+      // Numéro en collision avec une AUTRE vente : renumérotation déterministe.
+      header = { ...header, transaction_number: `${header.transaction_number}-${String(header.id).slice(0, 8)}` };
+      ({ error: txErr } = await supabase.from('pos_transactions').insert([header]));
+    }
+    if (txErr && isUniqueViolationError(txErr) && !/transaction_number/i.test(`${txErr.message} ${txErr.details || ''}`)) {
+      txErr = null; // inséré entre-temps (autre poste) : on complète les enfants
+      txPreExists = true;
+    }
+    if (txErr) {
+      throwIfTransient(txErr);
+      console.error('[Sync] Insertion directe pos_transactions échouée :', txErr.message);
+      return { ok: false, neutralized };
+    }
+  }
+
+  let childrenOk = true;
+  if (p_lines.length > 0) {
+    const res = await upsertSaleLinesResilient(p_lines);
+    if (!res.ok) childrenOk = false;
+    neutralized.push(...res.neutralized);
+  }
+  if (p_payments.length > 0) {
+    const { error: payErr } = await supabase.from('pos_payments').upsert(p_payments, { onConflict: 'id' });
+    if (payErr) {
+      throwIfTransient(payErr);
+      console.error('[Sync] Erreur insertion pos_payments :', payErr.message);
+      childrenOk = false;
+    }
+  }
+  if (p_transaction.status !== 'Annulée' && !txPreExists) {
+    for (const l of p_lines) {
+      if (!l.product_id || !(Number(l.quantity) > 0)) continue;
+      // Même op_id que le RPC ('sale:<ligne>') : jamais deux décréments.
+      const { error: stErr } = await applyServerStockDelta(`sale:${l.id}`, l.product_id, -Number(l.quantity), p_transaction.magasin_id);
+      if (stErr) {
+        throwIfTransient(stErr);
+        console.error('[Sync] Stock vente non remonté :', stErr.message);
+        childrenOk = false;
+      }
+    }
+  }
+  if (!childrenOk) console.error('[Sync] Insertion directe pos_transactions incomplète (lignes/paiements/stock).');
+  if (neutralized.length > 0) console.warn('[Sync] Vente synchronisée avec lignes détachées (produits inconnus) :', neutralized.join(', '));
+  return { ok: childrenOk, neutralized };
+}
+
+/** Pousse un retour (entête + lignes + stock idempotent). Lève sur erreur transitoire. */
+export async function syncPosReturnToServer(returnData: any): Promise<{ ok: boolean }> {
+  const lines: any[] = returnData.lines || [];
+  const exchangeLines: any[] = returnData.exchangeLines || [];
+  // Anti-double-comptage legacy : retour déjà Traité côté serveur avant nous.
+  let preStatus: string | null = null;
+  {
+    const { data: preRet, error: preErr } = await supabase.from('pos_returns').select('status').eq('id', returnData.id).maybeSingle();
+    throwIfTransient(preErr);
+    preStatus = (preRet as any)?.status ?? null;
+  }
+  const magasinId = isUuid(returnData.magasinId) ? returnData.magasinId : null;
+  if (preStatus === null) {
+    let header: any = {
+      id: returnData.id, return_number: returnData.returnNumber,
+      transaction_id: isUuid(returnData.transactionId) ? returnData.transactionId : null,
+      session_id: isUuid(returnData.sessionId) ? returnData.sessionId : null,
+      magasin_id: magasinId,
+      date: returnData.date,
+      type: returnData.type, total_refund: returnData.totalRefund ?? 0,
+      total_exchange: returnData.totalExchange ?? 0,
+      amount_to_pay: returnData.amountToPay ?? 0,
+      refund_method: returnData.refundMethod || 'Espèces',
+      complement_transaction_id: isUuid(returnData.complementTransactionId) ? returnData.complementTransactionId : null,
+      status: returnData.status,
+      notes: returnData.notes || null,
+      created_by: isUuid(returnData.createdBy) ? returnData.createdBy : null
+    };
+    let { error } = await supabase.from('pos_returns').upsert([header], { onConflict: 'id' });
+    if (error && isForeignKeyError(error)) {
+      // magasin / complément / session pas encore côté serveur : entête sans ces liens.
+      header = { ...header, magasin_id: null, complement_transaction_id: null };
+      ({ error } = await supabase.from('pos_returns').upsert([header], { onConflict: 'id' }));
+    }
+    if (error) {
+      throwIfTransient(error);
+      console.error('[Sync] INSERT_POS_RETURN échoué :', error.message);
+      return { ok: false };
+    }
+  }
+  let ok = true;
+  const allLinesData: any[] = [
+    ...lines.map((l: any) => ({
+      id: l.id || uuidv4(), return_id: returnData.id,
+      product_id: resolveReconciledProductId(l.productId, l.reference),
+      description: l.description, quantity: l.quantity, unit_price: l.unitPrice,
+      total: l.total, reason: l.reason || 'Retour'
+    })),
+    ...exchangeLines.map((l: any) => ({
+      id: l.id || uuidv4(), return_id: returnData.id,
+      product_id: resolveReconciledProductId(l.productId, l.reference),
+      description: l.description, quantity: l.quantity, unit_price: l.unitPrice,
+      total: l.total, reason: 'Échange'
+    })),
+  ];
+  if (allLinesData.length > 0) {
+    const res = await upsertReturnLinesResilient(allLinesData);
+    if (!res.ok) ok = false;
+    if (res.neutralized.length > 0) console.warn('[Sync] Retour synchronisé avec lignes détachées :', res.neutralized.join(', '));
+  }
+  // Stock : retours +, échanges − ; op_id par ligne (idempotent), sauf retour
+  // déjà Traité côté serveur avant nous (traité par l'ancien code, sans journal).
+  if (returnData.status === 'Traité' && preStatus !== 'Traité') {
+    for (const l of allLinesData) {
+      if (!l.product_id || !(Number(l.quantity) > 0)) continue;
+      const isExchange = l.reason === 'Échange';
+      const { error: stErr } = await applyServerStockDelta(`${isExchange ? 'exch' : 'ret'}:${l.id}`, l.product_id, isExchange ? -Number(l.quantity) : Number(l.quantity), magasinId);
+      if (stErr) {
+        throwIfTransient(stErr);
+        console.error('[Sync] Stock retour non remonté :', stErr.message);
+        ok = false;
+      }
+    }
+  }
+  return { ok };
+}
+
 export type SyncActionType = 'INSERT_CLIENT' | 'UPDATE_CLIENT' | 'DELETE_CLIENT' |
                               'INSERT_FACTURE_PAIEMENT' |
                              'INSERT_COUT' | 'UPDATE_COUT' | 'DELETE_COUT' |
@@ -282,7 +599,7 @@ export type SyncActionType = 'INSERT_CLIENT' | 'UPDATE_CLIENT' | 'DELETE_CLIENT'
                              'INSERT_POS_SUPPLIER' | 'UPDATE_POS_SUPPLIER' | 'DELETE_POS_SUPPLIER' |
                              'INSERT_POS_PRODUCT' | 'UPDATE_POS_PRODUCT' | 'DELETE_POS_PRODUCT' |
                              'INSERT_POS_STOCK_ENTRY' | 'UPDATE_POS_STOCK_ENTRY' | 'DELETE_POS_STOCK_ENTRY' |
-                             'INSERT_POS_STOCK_MOVEMENT' |
+                             'INSERT_POS_STOCK_MOVEMENT' | 'ADJUST_POS_STOCK' |
                              'INSERT_POS_INVENTORY' | 'UPDATE_POS_INVENTORY' | 'DELETE_POS_INVENTORY' |
                              'INSERT_POS_CASH_SESSION' | 'UPDATE_POS_CASH_SESSION' |
                              'INSERT_POS_TRANSACTION' | 'UPDATE_POS_TRANSACTION' | 'CLEAR_POS_SALES_HISTORY' | 'DELETE_POS_MOVEMENTS_BY_RANGE' |
@@ -828,6 +1145,8 @@ const ACTION_PRIORITY: Record<string, number> = {
   'INSERT_POS_STOCK_ENTRY': 5,
   'UPDATE_POS_STOCK_ENTRY': 5,
   'INSERT_POS_STOCK_MOVEMENT': 5,
+  // Delta de stock idempotent (commutatif : l'ordre n'importe pas).
+  'ADJUST_POS_STOCK': 5,
   'INSERT_POS_INVENTORY': 5,
   'UPDATE_POS_INVENTORY': 5,
   'INSERT_POS_RETURN': 5,
@@ -957,22 +1276,10 @@ export const ensureSupabaseAuth = async (): Promise<boolean> => {
         return true;
       }
     }
-    // Repli : Réauthentification automatique avec le profil connecté en local (auth_last_user)
-    if (typeof localStorage !== 'undefined') {
-      const stored = localStorage.getItem('auth_last_user');
-      if (stored) {
-        const user = JSON.parse(stored);
-        if (user?.email && user?.pin) {
-          const { data: authData, error: authError } = await supabase.auth.signInWithPassword({
-            email: user.email.toLowerCase().trim(),
-            password: user.pin.trim()
-          });
-          if (!authError && authData?.session) {
-            console.log('[SyncAuth] Reconnexion automatique Supabase Auth réussie pour :', user.email);
-            return true;
-          }
-        }
-      }
+    // Plus de reconnexion silencieuse par PIN stocké en clair (localStorage) :
+    // les actions restent en file et l'utilisateur est invité à se reconnecter.
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('sync-auth-required'));
     }
   } catch (err) {
     console.warn('[SyncAuth] Échec vérification auth session :', err);
@@ -984,6 +1291,48 @@ export const ensureSupabaseAuth = async (): Promise<boolean> => {
 let syncLock = false;
 // Chaîne de sérialisation des écritures file (read-modify-write atomique)
 let queueChain: Promise<void> = Promise.resolve();
+
+/**
+ * Réécriture sérialisée de la file (seul point d'écriture autorisé hors
+ * queueSyncAction) : une action enfilée en parallèle n'est plus écrasée.
+ */
+export const mutateSyncQueue = async (fn: (queue: SyncAction[]) => SyncAction[] | Promise<SyncAction[]>): Promise<void> => {
+  const task = async () => {
+    await ensureDbHealth().catch(() => {});
+    const current: SyncAction[] = (await db.syncQueue.getItem<SyncAction[]>('queue')) || [];
+    const next = await fn([...current]);
+    await db.syncQueue.setItem('queue', next);
+  };
+  queueChain = queueChain.then(task, task);
+  await queueChain;
+};
+
+/**
+ * Exclusion mutuelle de la synchro : dans l'onglet (syncLock) ET entre onglets /
+ * fenêtres Electron (Web Locks API). Sans cela, deux onglets vidaient la même
+ * file en parallèle (doublons d'envoi, double décrément de stock).
+ */
+const SYNC_WEB_LOCK = 'hinov-sync-queue';
+const runExclusive = async <T,>(fn: () => Promise<T>): Promise<{ ran: boolean; result?: T }> => {
+  if (syncLock) return { ran: false };
+  syncLock = true;
+  try {
+    const locks: any = typeof navigator !== 'undefined' ? (navigator as any).locks : null;
+    if (locks && typeof locks.request === 'function') {
+      let ran = false;
+      let result: T | undefined;
+      await locks.request(SYNC_WEB_LOCK, { ifAvailable: true }, async (lock: any) => {
+        if (!lock) return; // un autre onglet synchronise déjà
+        ran = true;
+        result = await fn();
+      });
+      return { ran, result };
+    }
+    return { ran: true, result: await fn() };
+  } finally {
+    syncLock = false;
+  }
+};
 
 // ── Anti-boucle toasts (cause n°1 des messages en boucle) ────────────────────
 // Le store syncErrors est vidé à chaque rejeu (réconciliation), ce qui remettait
@@ -1032,9 +1381,12 @@ const isSyncWarning = (e: any): boolean =>
   !!e?.warning || String(e?.action?.id || '').startsWith('warn-') || !!e?.action?.payload?.droppedFlags;
 
 // Vider la file d'attente
-export const processSyncQueue = async () => {
-  if (syncLock) return;
-  syncLock = true;
+export const processSyncQueue = async (): Promise<boolean> => {
+  const r = await runExclusive(() => processSyncQueueInner());
+  return r.ran;
+};
+
+async function processSyncQueueInner(): Promise<void> {
   try {
     // Base locale réparée d'abord (sinon file illisible = run fantôme).
     await ensureDbHealth().catch(() => {});
@@ -1074,13 +1426,22 @@ export const processSyncQueue = async () => {
       );
       if (invalidNotifIds.size > 0) {
         console.warn(`[Sync] Purge file : ${invalidNotifIds.size} notification(s) invalide(s) jetée(s).`);
+        // Écriture sérialisée : une vente enfilée entre-temps n'est pas écrasée.
+        await mutateSyncQueue(q => q.filter(a => !invalidNotifIds.has(a.id)));
         const nextQueue = currentQueue.filter(a => !invalidNotifIds.has(a.id));
-        await db.syncQueue.setItem('queue', nextQueue);
-        // Recharge la file nettoyée pour la suite du run.
         currentQueue.length = 0;
         currentQueue.push(...nextQueue);
       }
     } catch {}
+
+    // Pierres tombales : une vente / un retour / une session couverts par une
+    // purge serveur (faite depuis un autre poste) ne sont jamais repoussés.
+    let activePurges: PosPurge[] = [];
+    if (currentQueue.some(a => a.type === 'INSERT_POS_TRANSACTION' || a.type === 'INSERT_POS_RETURN' || a.type === 'INSERT_POS_CASH_SESSION')) {
+      activePurges = await fetchPosPurges().catch(() => []);
+    }
+    const purgedDateOf = (a: SyncAction): string | undefined =>
+      a.type === 'INSERT_POS_CASH_SESSION' ? a.payload?.openedAt : a.payload?.date;
 
     // Tri ordonné selon les dépendances (ex: configurations et sessions avant transactions)
     const sortedQueue = [...currentQueue].sort((a, b) => {
@@ -1097,6 +1458,13 @@ export const processSyncQueue = async () => {
 
     for (const action of sortedQueue) {
       if (isRetiredServicePayload(action.type, action.payload)) {
+        processedIds.add(action.id);
+        continue;
+      }
+      if (activePurges.length > 0
+        && (action.type === 'INSERT_POS_TRANSACTION' || action.type === 'INSERT_POS_RETURN' || action.type === 'INSERT_POS_CASH_SESSION')
+        && isCoveredByPurge(purgedDateOf(action), action.payload?.magasinId, activePurges)) {
+        console.warn(`[Sync] ${action.type} ${action.payload?.id} couvert par une purge serveur : non repoussé.`);
         processedIds.add(action.id);
         continue;
       }
@@ -2702,6 +3070,18 @@ export const processSyncQueue = async () => {
             break;
           }
 
+          // Stock : la quantité n'est envoyée qu'à la CRÉATION. Si le produit existe
+          // déjà (rejeu, réconciliation), on n'écrase jamais le stock serveur
+          // (les ventes des autres postes seraient perdues).
+          let productExists = false;
+          try {
+            const { data: existingProd, error: existErr } = await supabase.from('pos_products').select('id').eq('id', resolvedId).maybeSingle();
+            if (existErr && isNetworkOrTransientError(existErr)) throw new Error(`[NetworkError] ${existErr.message}`);
+            productExists = !!existingProd;
+          } catch (e: any) {
+            if (String(e?.message || '').startsWith('[NetworkError]')) throw e;
+          }
+
           const validFamily = (fam === 'Livre' || fam === 'Fourniture' || fam === 'Service') ? fam : 'Fourniture';
           const safeRef = ref || `REF-${resolvedId.slice(0, 8).toUpperCase()}`;
           const safeName = action.payload.name || 'Produit';
@@ -2718,7 +3098,7 @@ export const processSyncQueue = async () => {
             supplier_id: (!opts.stripFk && isUuid(action.payload.supplierId)) ? action.payload.supplierId : null,
             purchase_price: Number(action.payload.purchasePrice) || 0,
             selling_price: Number(action.payload.sellingPrice) || 0,
-            quantity: Number(action.payload.quantity) || 0,
+            ...(productExists ? {} : { quantity: Math.max(0, Number(action.payload.quantity) || 0) }),
             min_stock: Number(action.payload.minStock) || 0,
             image_url: (!opts.stripImage && action.payload.imageUrl) ? action.payload.imageUrl : null,
             description: action.payload.description || null,
@@ -2792,6 +3172,19 @@ export const processSyncQueue = async () => {
           for (const [k, v] of Object.entries(payload)) {
             if (v !== undefined) data[k] = v;
           }
+          // Stock : JAMAIS de quantité absolue sur une mise à jour (elle écrasait
+          // les ventes des autres postes et, réordonnée avant la vente, faisait
+          // décrémenter deux fois). Le stock évolue par ADJUST_POS_STOCK / RPC.
+          // Exception : produit absent du serveur (création différée) → quantité locale.
+          let updProductExists = true;
+          try {
+            const { data: existingUpd, error: existUpdErr } = await supabase.from('pos_products').select('id').eq('id', resolveProductUuid(id, data.reference)).maybeSingle();
+            if (existUpdErr && isNetworkOrTransientError(existUpdErr)) throw new Error(`[NetworkError] ${existUpdErr.message}`);
+            if (!existUpdErr) updProductExists = !!existingUpd;
+          } catch (e: any) {
+            if (String(e?.message || '').startsWith('[NetworkError]')) throw e;
+          }
+          if (updProductExists) delete data.quantity;
           const ref = data.reference;
           const fam = data.family;
           if (fam === 'Service' || ref?.startsWith('SRV-') || id === '00000000-0000-0000-0000-000000000000' || id?.startsWith('srv-')) {
@@ -2891,6 +3284,19 @@ export const processSyncQueue = async () => {
           }
           break;
         }
+        case 'ADJUST_POS_STOCK': {
+          // Delta de stock idempotent (op_id = id de l'action métier, stable aux rejeux).
+          const opId = action.payload?.id ? `adj:${action.payload.id}` : '';
+          const pid = resolveProductUuid(remapProductId(action.payload?.productId) || undefined, action.payload?.reference);
+          if (!opId || !isUuid(pid) || !Number(action.payload?.delta)) {
+            success = true;
+            break;
+          }
+          const { error } = await applyServerStockDelta(opId, pid, Number(action.payload.delta), action.payload.magasinId);
+          if (error) console.error('[Sync] ADJUST_POS_STOCK échoué :', error.message || error);
+          success = checkResult(error);
+          break;
+        }
         case 'INSERT_POS_STOCK_MOVEMENT': {
           const rawPid = action.payload.productId;
           const ref = action.payload.reference;
@@ -2904,7 +3310,7 @@ export const processSyncQueue = async () => {
             success = true;
             break;
           }
-          const { error } = await supabase.from('pos_stock_movements').upsert([{
+          const movementRow: any = {
             id: action.payload.id || uuidv4(),
             product_id: resolvedProductId,
             type: action.payload.type,
@@ -2912,8 +3318,15 @@ export const processSyncQueue = async () => {
             reference: action.payload.reference || null,
             date: action.payload.date || new Date().toISOString(),
             created_by: action.payload.createdBy ? String(action.payload.createdBy) : null,
-            notes: action.payload.notes || null
-          }], { onConflict: 'id' });
+            notes: action.payload.notes || null,
+            ...(isUuid(action.payload.magasinId) ? { magasin_id: action.payload.magasinId } : {})
+          };
+          let { error } = await supabase.from('pos_stock_movements').upsert([movementRow], { onConflict: 'id' });
+          if (error && isForeignKeyError(error) && movementRow.magasin_id) {
+            // Magasin inconnu du serveur : le mouvement est conservé sans magasin.
+            const { magasin_id: _m, ...withoutMag } = movementRow;
+            ({ error } = await supabase.from('pos_stock_movements').upsert([withoutMag], { onConflict: 'id' }));
+          }
           if (error) {
             if (isForeignKeyError(error)) {
               // C2 : FK avalée → erreur visible avec rejeu au lieu d'un succès silencieux.
@@ -2973,8 +3386,8 @@ export const processSyncQueue = async () => {
           // sauf si déjà Validée avant notre upsert (rejeu : incrément déjà appliqué).
           if (!error && entryData.status === 'Validé' && !entryPreValidated) {
             for (const l of (lines || [])) {
-              if (!isUuid(l.productId) || !(Number(l.quantity) > 0)) continue;
-              const { error: stErr } = await supabase.rpc('increment_pos_stock', { p_product_id: l.productId, p_delta: Number(l.quantity) });
+              if (!isUuid(l.productId) || !(Number(l.quantity) > 0) || !l.id) continue;
+              const { error: stErr } = await applyServerStockDelta(`entry:${l.id}`, l.productId, Number(l.quantity), entryData.magasinId);
               if (stErr) { console.error('[Sync] Stock entrée non remonté :', stErr.message); entryOk = false; }
             }
           } else if (!error && entryData.status === 'Validé' && entryPreValidated) {
@@ -3001,7 +3414,7 @@ export const processSyncQueue = async () => {
               const { data: prev } = await supabase.from('pos_stock_entries').select('status').eq('id', id).maybeSingle();
               prevStatus = (prev as any)?.status || null;
               if (prevStatus && prevStatus !== data.status) {
-                const { data: pl } = await supabase.from('pos_stock_entry_lines').select('product_id,quantity').eq('entry_id', id);
+                const { data: pl } = await supabase.from('pos_stock_entry_lines').select('id,product_id,quantity').eq('entry_id', id);
                 prevLines = (pl as any[]) || [];
               }
             } catch {}
@@ -3048,16 +3461,20 @@ export const processSyncQueue = async () => {
             // de statut seul ne doit jamais vider les lignes).
             // Miroir des transitions locales : →Validé incrémente, Validé→Annulé décrémente
             if (prevStatus && prevStatus !== data.status) {
+              // op_id : stockOpId (unique par transition, posé à l'enfilage) sinon
+              // identifiant déterministe → une transition rejouée n'est appliquée qu'une fois.
+              const transitionOp = action.payload.stockOpId ? String(action.payload.stockOpId) : null;
+              const validateLines = (lines && lines.length > 0) ? lines : prevLines.map((pl: any) => ({ id: pl.id, productId: pl.product_id, quantity: pl.quantity }));
               if (data.status === 'Validé') {
-                for (const l of (lines || [])) {
-                  if (!isUuid(l.productId) || !(Number(l.quantity) > 0)) continue;
-                  const { error: stErr } = await supabase.rpc('increment_pos_stock', { p_product_id: l.productId, p_delta: Number(l.quantity) });
+                for (const l of validateLines) {
+                  if (!isUuid(l.productId) || !(Number(l.quantity) > 0) || !l.id) continue;
+                  const { error: stErr } = await applyServerStockDelta(transitionOp ? `${transitionOp}:${l.id}` : `entry:${l.id}`, l.productId, Number(l.quantity), data.magasinId);
                   if (stErr) { console.error('[Sync] Stock entrée non remonté :', stErr.message); updOk = false; }
                 }
               } else if (data.status === 'Annulé' && prevStatus === 'Validé') {
                 for (const l of prevLines) {
-                  if (!isUuid(l.product_id) || !(Number(l.quantity) > 0)) continue;
-                  const { error: stErr } = await supabase.rpc('increment_pos_stock', { p_product_id: l.product_id, p_delta: -Number(l.quantity) });
+                  if (!isUuid(l.product_id) || !(Number(l.quantity) > 0) || !l.id) continue;
+                  const { error: stErr } = await applyServerStockDelta(transitionOp ? `${transitionOp}:${l.id}` : `entrycancel:${l.id}`, l.product_id, -Number(l.quantity), data.magasinId);
                   if (stErr) { console.error('[Sync] Stock annulation non remonté :', stErr.message); updOk = false; }
                 }
               }
@@ -3114,8 +3531,8 @@ export const processSyncQueue = async () => {
           if (!error && invOk && invData.status === 'Terminé' && !invPreDone) {
             for (const l of (lines || [])) {
               const delta = Number(l.difference ?? ((Number(l.countedQty) || 0) - (Number(l.expectedQty) || 0)));
-              if (!isUuid(l.productId) || !(delta !== 0)) continue;
-              const { error: stErr } = await supabase.rpc('increment_pos_stock', { p_product_id: l.productId, p_delta: delta });
+              if (!isUuid(l.productId) || !(delta !== 0) || !l.id) continue;
+              const { error: stErr } = await applyServerStockDelta(`inv:${l.id}`, l.productId, delta, invData.magasinId);
               if (stErr) { console.error('[Sync] Stock inventaire non remonté :', stErr.message); invOk = false; }
             }
           } else if (!error && invData.status === 'Terminé' && invPreDone) {
@@ -3161,138 +3578,84 @@ export const processSyncQueue = async () => {
           success = checkResult(error);
           break;
         }
-        case 'INSERT_POS_CASH_SESSION': {
-          const { error } = await supabase.from('pos_cash_sessions').upsert([{
-            id: action.payload.id, cashier_id: isUuid(action.payload.cashierId) ? action.payload.cashierId : null,
-            opened_at: action.payload.openedAt, initial_fund: action.payload.initialFund,
-            status: action.payload.status
-          }], { onConflict: 'id' });
-          success = checkResult(error);
-          break;
-        }
+        case 'INSERT_POS_CASH_SESSION':
         case 'UPDATE_POS_CASH_SESSION': {
-          const { id, ...data } = action.payload;
-          const mapped: any = {};
-          if (data.closedAt !== undefined) mapped.closed_at = data.closedAt;
-          if (data.finalAmount !== undefined) mapped.final_amount = data.finalAmount;
-          if (data.expectedAmount !== undefined) mapped.expected_amount = data.expectedAmount;
-          if (data.difference !== undefined) mapped.difference = data.difference;
-          if (data.status !== undefined) mapped.status = data.status;
-          const { error } = await supabase.from('pos_cash_sessions').update(mapped).eq('id', id);
+          // Ouverture et clôture partagent un upsert de la ligne COMPLÈTE issue de
+          // l'état local le plus frais : une clôture ne dépend plus de la réussite
+          // préalable de l'ouverture (avant : update sur 0 ligne = « succès »
+          // silencieux, clôture perdue), et une ouverture rejouée ne rouvre plus
+          // une session clôturée (garde également posée côté serveur).
+          const { id, ...data } = action.payload || {};
+          if (!isUuid(id)) { success = true; break; }
+          let localSession: any = null;
+          try {
+            const list = (await db.posCashSessions.getItem<any[]>('data')) || [];
+            localSession = list.find((x: any) => x?.id === id) || null;
+          } catch {}
+          const sess: any = { ...(localSession || {}), ...data };
+          if (localSession?.status === 'Fermée' && sess.status !== 'Fermée') {
+            Object.assign(sess, {
+              status: 'Fermée', closedAt: localSession.closedAt, finalAmount: localSession.finalAmount,
+              expectedAmount: localSession.expectedAmount, difference: localSession.difference,
+            });
+          }
+          if (!sess.openedAt) {
+            // Ni ouverture connue ni session locale (cache purgé) : mise à jour
+            // partielle VÉRIFIÉE (0 ligne modifiée = échec visible, pas un succès).
+            const mapped: any = {};
+            if (data.closedAt !== undefined) mapped.closed_at = data.closedAt;
+            if (data.finalAmount !== undefined) mapped.final_amount = data.finalAmount;
+            if (data.expectedAmount !== undefined) mapped.expected_amount = data.expectedAmount;
+            if (data.difference !== undefined) mapped.difference = data.difference;
+            if (data.status !== undefined) mapped.status = data.status;
+            const { data: updRows, error } = await supabase.from('pos_cash_sessions').update(mapped).eq('id', id).select('id');
+            success = checkResult(error) && Array.isArray(updRows) && updRows.length > 0;
+            if (!success && !error) console.error('[Sync] Session de caisse introuvable côté serveur pour la clôture :', id);
+            break;
+          }
+          let sessionRow: any = {
+            id,
+            cashier_id: isUuid(sess.cashierId) ? sess.cashierId : null,
+            magasin_id: isUuid(sess.magasinId) ? sess.magasinId : null,
+            opened_at: sess.openedAt,
+            closed_at: sess.closedAt ?? null,
+            initial_fund: Number(sess.initialFund) || 0,
+            final_amount: sess.finalAmount ?? null,
+            expected_amount: sess.expectedAmount ?? null,
+            difference: sess.difference ?? null,
+            status: sess.status || 'Ouverte'
+          };
+          let { error } = await supabase.from('pos_cash_sessions').upsert([sessionRow], { onConflict: 'id' });
+          if (error && isForeignKeyError(error) && sessionRow.magasin_id) {
+            sessionRow = { ...sessionRow, magasin_id: null };
+            ({ error } = await supabase.from('pos_cash_sessions').upsert([sessionRow], { onConflict: 'id' }));
+          }
           success = checkResult(error);
+          if (error) console.error(`[Sync] ${action.type} échoué :`, error.message);
+          // Unicité « une session ouverte par caissier et par jour » : non bloquante
+          // (une session hors-ligne porte déjà des ventes), mais signalée.
+          if (success && sessionRow.status === 'Ouverte' && sessionRow.cashier_id) {
+            try {
+              const dayStart = new Date(sessionRow.opened_at);
+              dayStart.setHours(0, 0, 0, 0);
+              const dayEnd = new Date(dayStart.getTime() + 24 * 60 * 60 * 1000);
+              const { data: dups } = await supabase.from('pos_cash_sessions').select('id')
+                .eq('cashier_id', sessionRow.cashier_id).eq('status', 'Ouverte').neq('id', id)
+                .gte('opened_at', dayStart.toISOString()).lt('opened_at', dayEnd.toISOString());
+              if (Array.isArray(dups) && dups.length > 0) {
+                await upsertSyncWarning(
+                  `warn-dup-session-${id}`, action.type,
+                  { id, cashierId: sessionRow.cashier_id, duplicates: dups.map((d: any) => d.id) },
+                  'Plusieurs sessions de caisse ouvertes le même jour pour ce caissier (postes différents hors-ligne). Clôturez la session en trop depuis la page Caisse.'
+                );
+              }
+            } catch { /* contrôle best-effort */ }
+          }
           break;
         }
         case 'INSERT_POS_TRANSACTION': {
-          const { lines, payments, ...txData } = action.payload;
-          
-          const p_transaction = {
-            id: txData.id || uuidv4(),
-            transaction_number: txData.transactionNumber,
-            cashier_id: isUuid(txData.cashierId) ? txData.cashierId : null,
-            session_id: isUuid(txData.sessionId) ? txData.sessionId : null,
-            date: txData.date,
-            subtotal: txData.subtotal,
-            discount_amount: txData.discountAmount || 0,
-            total: txData.total,
-            status: txData.status
-          };
-
-          const p_lines = (lines || []).map((l: any) => ({
-            id: l.id || uuidv4(),
-            transaction_id: p_transaction.id,
-            product_id: isUuid(l.productId || l.product_id) ? (l.productId || l.product_id) : null,
-            description: l.description || l.name || l.product_name || 'Article',
-            quantity: Number(l.quantity) || 1,
-            unit_price: Number(l.unitPrice ?? l.unit_price ?? 0),
-            discount_percent: Number(l.discountPercent ?? l.discount_percent ?? 0),
-            discount_amount: Number(l.discountAmount ?? l.discount_amount ?? 0),
-            total: Number(l.total ?? (Number(l.quantity || 1) * Number(l.unitPrice ?? l.unit_price ?? 0))),
-            cost_price: Number(l.costPrice ?? l.cost_price ?? 0)
-          }));
-
-          const p_payments = (payments || []).map((p: any) => ({
-            id: p.id || uuidv4(),
-            transaction_id: p_transaction.id,
-            method: p.method || 'Espèces',
-            amount: Number(p.amount ?? p_transaction.total),
-            reference: p.reference || null
-          }));
-
-          // Garde B7 : neutraliser les produits inconnus du serveur AVANT le RPC,
-          // sinon la FK fait échouer atomiquement toute la vente, puis le repli partiel
-          // crée un en-tête sans lignes → « 0 articles » dans l'historique.
-          const neutralizedBefore: string[] = [];
-          try {
-            const serverIds = await fetchServerProductIds();
-            if (serverIds) {
-              const s = sanitizeSaleLines(p_lines, serverIds);
-              if (s.neutralized.length > 0) {
-                neutralizedBefore.push(...s.neutralized);
-                p_lines.splice(0, p_lines.length, ...s.lines);
-                console.warn('[Sync] Produits inconnus détachés avant envoi (vente préservée) :', s.neutralized.join(', '));
-              }
-            }
-          } catch { /* catalogue injoignable : le repli résilient prendra le relais */ }
-
-          let p_stock_entry = null;
-          let p_stock_entry_lines = null;
-
-          const { error } = await supabase.rpc('process_pos_transaction', {
-            p_transaction, p_lines, p_payments, p_stock_entry, p_stock_entry_lines
-          });
-
-          if (error) {
-            if (isNetworkOrTransientError(error)) {
-              throw new Error(`[NetworkError] ${error.message}`);
-            }
-            console.warn('[Sync] RPC process_pos_transaction échoué, repli sur insertion directe :', error.message);
-            // Idempotence du stock : si la transaction existe déjà (rejeu), ne pas re-décrémenter
-            let txPreExists = false;
-            try {
-              const { data: preTx } = await supabase.from('pos_transactions').select('id').eq('id', p_transaction.id).maybeSingle();
-              txPreExists = !!preTx;
-            } catch {}
-            const { error: txErr } = await supabase.from('pos_transactions').upsert([p_transaction], { onConflict: 'id' });
-            if (!txErr) {
-              let childrenOk = true;
-              if (p_lines.length > 0) {
-                // Résilient : une ligne en échec ne fait plus perdre les autres ;
-                // une ligne au produit inconnu est conservée détachée (product_id null).
-                const res = await upsertSaleLinesResilient(p_lines);
-                if (!res.ok) childrenOk = false;
-                neutralizedBefore.push(...res.neutralized);
-              }
-              if (p_payments.length > 0) {
-                const { error: payErr } = await supabase.from('pos_payments').upsert(p_payments, { onConflict: 'id' });
-                if (payErr) {
-                  if (isNetworkOrTransientError(payErr)) throw new Error(`[NetworkError] ${payErr.message}`);
-                  console.error('[Sync] Erreur insertion pos_payments :', payErr.message);
-                  childrenOk = false;
-                }
-              }
-              // Décrément stock serveur (le RPC le fait dans le chemin nominal ; le repli doit aussi le faire)
-              // Sauf rejeu (transaction déjà présente) pour ne pas décrémenter deux fois
-              if (txData.status !== 'Annulée' && !txPreExists) {
-                for (const l of p_lines) {
-                  if (!l.product_id || !(Number(l.quantity) > 0)) continue;
-                  const { error: stErr } = await supabase.rpc('increment_pos_stock', { p_product_id: l.product_id, p_delta: -Number(l.quantity) });
-                  if (stErr) { console.error('[Sync] Stock vente non remonté :', stErr.message); childrenOk = false; }
-                }
-              }
-              // Succès réel : header + lignes + paiements + stock (sinon file d'erreur visible et rejeu)
-              success = childrenOk;
-              if (!childrenOk) console.error('[Sync] Insertion directe pos_transactions incomplète (lignes/paiements/stock).');
-              if (neutralizedBefore.length > 0) console.warn('[Sync] Vente synchronisée avec lignes détachées (produits inconnus) :', neutralizedBefore.join(', '));
-            } else {
-              if (isNetworkOrTransientError(txErr)) {
-                throw new Error(`[NetworkError] ${txErr.message}`);
-              }
-              console.error('[Sync] Insertion directe pos_transactions échouée :', txErr.message);
-              success = false;
-            }
-          } else {
-            success = true;
-          }
+          const res = await syncPosTransactionToServer(action.payload);
+          success = res.ok;
           break;
         }
         case 'UPDATE_POS_TRANSACTION': {
@@ -3339,160 +3702,74 @@ export const processSyncQueue = async () => {
           if (!success) console.error('[Sync] UPDATE_POS_TRANSACTION incomplet.');
           break;
         }
-        case 'CLEAR_POS_SALES_HISTORY': {
-          // D4 : wipe à double détente — jamais sans confirmation explicite, et les
-          // actions de données antérieures au wipe sont retirées de la file pour ne
-          // pas ressusciter des ventes supprimées (ni effacer des ventes repoussées).
-          if (action.payload?.confirmed !== true) {
-            console.error('[Sync] CLEAR_POS_SALES_HISTORY sans confirmation : refusé.');
-            success = false;
-            break;
-          }
-          // CORRIGÉ : les actions couvertes par le wipe ne sont retirées de la file
-          // qu'APRÈS succès serveur (buffer local). En cas d'échec, elles sont
-          // conservées pour rejeu — plus de perte définitive sur wipe partiel.
-          const pendingWipeIds: string[] = [];
-          try {
-            const q: SyncAction[] = (await db.syncQueue.getItem('queue')) || [];
-            // Périmètre complet : toute donnée POS antérieure au wipe est retirée
-            // (sinon repoussée après suppression : stock/CA ressuscités).
-            const wipeable = new Set(['INSERT_POS_TRANSACTION', 'UPDATE_POS_TRANSACTION', 'INSERT_POS_PAYMENT', 'INSERT_POS_RETURN', 'UPDATE_POS_RETURN', 'INSERT_POS_CASH_SESSION', 'UPDATE_POS_CASH_SESSION', 'INSERT_POS_STOCK_ENTRY', 'UPDATE_POS_STOCK_ENTRY', 'INSERT_POS_INVENTORY', 'UPDATE_POS_INVENTORY', 'INSERT_POS_STOCK_MOVEMENT']);
-            for (const a of q) {
-              if (a.id !== action.id && wipeable.has(a.type) && (a.timestamp || 0) <= (action.timestamp || 0)) {
-                pendingWipeIds.push(a.id);
-              }
-            }
-          } catch {}
-          const { error: e1 } = await supabase.from('pos_return_lines').delete().neq('id', '00000000-0000-0000-0000-000000000000');
-          if (e1 && isNetworkOrTransientError(e1)) throw new Error(`[NetworkError] ${e1.message}`);
-          const { error: e2 } = await supabase.from('pos_returns').delete().neq('id', '00000000-0000-0000-0000-000000000000');
-          if (e2 && isNetworkOrTransientError(e2)) throw new Error(`[NetworkError] ${e2.message}`);
-          const { error: e3 } = await supabase.from('pos_payments').delete().neq('id', '00000000-0000-0000-0000-000000000000');
-          if (e3 && isNetworkOrTransientError(e3)) throw new Error(`[NetworkError] ${e3.message}`);
-          const { error: e4 } = await supabase.from('pos_transaction_lines').delete().neq('id', '00000000-0000-0000-0000-000000000000');
-          if (e4 && isNetworkOrTransientError(e4)) throw new Error(`[NetworkError] ${e4.message}`);
-          const { error: e5 } = await supabase.from('pos_transactions').delete().neq('id', '00000000-0000-0000-0000-000000000000');
-          if (e5 && isNetworkOrTransientError(e5)) throw new Error(`[NetworkError] ${e5.message}`);
-          // Atomicité : toute erreur logique (RLS, contrainte) fait échouer le wipe
-          // (rejeu visible) au lieu d'un succès partiel silencieux.
-          const wipeErr = e1 || e2 || e3 || e4 || e5;
-          if (wipeErr) {
-            console.error('[Sync] CLEAR_POS_SALES_HISTORY partiel, rejeu programmé :', wipeErr.message);
-            success = false;
-          } else {
-            for (const wid of pendingWipeIds) processedIds.add(wid);
-            success = true;
-          }
-          break;
-        }
+        case 'CLEAR_POS_SALES_HISTORY':
         case 'DELETE_POS_MOVEMENTS_BY_RANGE': {
-          // D4 : même garde que CLEAR — confirmation exigée, et les ventes/retours
-          // de la plage encore en file sont retirés pour ne pas être repoussés
-          // après la suppression.
+          // Purge ATOMIQUE côté serveur (RPC purge_pos_sales) : plus de
+          // suppressions table par table qui laissaient des ventes sans lignes
+          // quand la dernière étape échouait (vente liée à un versement).
+          // La purge est enregistrée (pos_purges) : les autres postes ne
+          // ressuscitent plus les ventes purgées.
           if (action.payload?.confirmed !== true) {
-            console.error('[Sync] DELETE_POS_MOVEMENTS_BY_RANGE sans confirmation : refusé.');
+            console.error(`[Sync] ${action.type} sans confirmation : refusé.`);
             success = false;
             break;
           }
-          const { startDate, endDate } = action.payload;
-          const startIso = `${startDate}T00:00:00.000Z`;
-          const endIso = `${endDate}T23:59:59.999Z`;
-          const rangeStart = Date.parse(startIso);
-          const rangeEnd = Date.parse(endIso);
-          // Comparaison sur timestamps normalisés (formats ISO ou YYYY-MM-DD).
-          const inRange = (d: any) => {
-            if (typeof d !== 'string' || !d) return false;
-            const t = Date.parse(d.length === 10 ? `${d}T00:00:00.000Z` : d);
-            return Number.isFinite(t) && t >= rangeStart && t <= rangeEnd;
-          };
-          const pendingRangeWipeIds: string[] = [];
+          const isRange = action.type === 'DELETE_POS_MOVEMENTS_BY_RANGE';
+          const purgeId = isUuid(action.payload?.purgeId) ? action.payload.purgeId : null;
+          if (!purgeId) {
+            // Ancienne action (avant identifiant de purge) : impossible de la
+            // rendre idempotente → refus visible, à relancer depuis l'écran.
+            console.error(`[Sync] ${action.type} sans purgeId : à relancer depuis l'application.`);
+            success = false;
+            break;
+          }
+          const magasinScope = isUuid(action.payload?.magasinId) ? action.payload.magasinId : null;
+          const { data: purgeRes, error: purgeErr } = await supabase.rpc('purge_pos_sales', {
+            p_purge_id: purgeId,
+            p_start: isRange ? action.payload.startDate : null,
+            p_end: isRange ? action.payload.endDate : null,
+            p_magasin_id: magasinScope,
+            p_tz: action.payload?.tz || 'UTC',
+          });
+          if (purgeErr) {
+            if (isNetworkOrTransientError(purgeErr)) throw new Error(`[NetworkError] ${purgeErr.message}`);
+            console.error(`[Sync] ${action.type} refusé par le serveur :`, purgeErr.message);
+            success = false;
+            break;
+          }
+          const skipped = Number((purgeRes as any)?.skipped_transactions || 0);
+          if (skipped > 0) {
+            await upsertSyncWarning(
+              `warn-purge-${purgeId}`, action.type, { id: purgeId, skipped },
+              `${skipped} vente(s) rattachée(s) à un versement n'ont pas été supprimées (traçabilité des encaissements).`
+            );
+          }
+          purgesCache = null; // la nouvelle pierre tombale sera relue
+          // Les actions de données antérieures et couvertes encore en file ne
+          // sont plus repoussées (sinon : ventes ressuscitées).
           try {
             const q: SyncAction[] = (await db.syncQueue.getItem('queue')) || [];
-            const wipeableRange = new Set(['INSERT_POS_TRANSACTION', 'INSERT_POS_RETURN', 'INSERT_POS_PAYMENT', 'INSERT_POS_STOCK_ENTRY', 'INSERT_POS_INVENTORY', 'INSERT_POS_STOCK_MOVEMENT']);
+            const wipeable = new Set(['INSERT_POS_TRANSACTION', 'UPDATE_POS_TRANSACTION', 'INSERT_POS_PAYMENT', 'INSERT_POS_RETURN', 'UPDATE_POS_RETURN', 'INSERT_POS_CASH_SESSION', 'UPDATE_POS_CASH_SESSION']);
+            const syntheticPurge: PosPurge = {
+              id: purgeId,
+              startDate: isRange ? action.payload.startDate : null,
+              endDate: isRange ? action.payload.endDate : null,
+              magasinId: magasinScope,
+              tz: action.payload?.tz || 'UTC',
+              // Couvre tout ce qui a été enfilé avant la demande de purge.
+              createdAt: new Date((action.timestamp || Date.now()) + 10 * 60 * 1000).toISOString(),
+            };
             for (const a of q) {
-              if (a.id === action.id) continue;
-              if (wipeableRange.has(a.type) && inRange(a.payload?.date)) {
-                pendingRangeWipeIds.push(a.id);
+              if (a.id === action.id || !wipeable.has(a.type) || (a.timestamp || 0) > (action.timestamp || 0)) continue;
+              const when = a.type.includes('CASH_SESSION') ? a.payload?.openedAt : a.payload?.date;
+              if (!when) {
+                // UPDATE sans date : retiré seulement pour un vidage complet.
+                if (!isRange && !magasinScope) processedIds.add(a.id);
+                continue;
               }
+              if (isCoveredByPurge(when, a.payload?.magasinId, [syntheticPurge])) processedIds.add(a.id);
             }
           } catch {}
-
-          // 1. Transactions de la plage
-          const { data: targetTxs, error: txFetchErr } = await supabase
-            .from('pos_transactions')
-            .select('id')
-            .gte('date', startIso)
-            .lte('date', endIso);
-
-          if (txFetchErr && isNetworkOrTransientError(txFetchErr)) throw new Error(`[NetworkError] ${txFetchErr.message}`);
-          if (txFetchErr) {
-            console.error('[Sync] DELETE_RANGE lecture ventes échouée :', txFetchErr.message);
-            success = false;
-            break;
-          }
-
-          const txIds = (targetTxs || []).map((t: any) => t.id);
-
-          if (txIds.length > 0) {
-            const { error: delPayErr } = await supabase.from('pos_payments').delete().in('transaction_id', txIds);
-            const { error: delLinesErr } = await supabase.from('pos_transaction_lines').delete().in('transaction_id', txIds);
-            const { error: delTxErr } = await supabase.from('pos_transactions').delete().in('id', txIds);
-            for (const e of [delPayErr, delLinesErr, delTxErr]) {
-              if (e && isNetworkOrTransientError(e)) throw new Error(`[NetworkError] ${e.message}`);
-            }
-            const rangeErr = delPayErr || delLinesErr || delTxErr;
-            if (rangeErr) {
-              console.error('[Sync] DELETE_RANGE ventes partiel, rejeu programmé :', rangeErr.message);
-              success = false;
-              break;
-            }
-          }
-
-          // 2. Retours de la plage
-          const { data: targetReturns, error: retFetchErr } = await supabase
-            .from('pos_returns')
-            .select('id')
-            .gte('date', startIso)
-            .lte('date', endIso);
-
-          if (retFetchErr && isNetworkOrTransientError(retFetchErr)) throw new Error(`[NetworkError] ${retFetchErr.message}`);
-
-          const returnIds = (targetReturns || []).map((r: any) => r.id);
-          if (returnIds.length > 0) {
-            const { error: delRetLinesErr } = await supabase.from('pos_return_lines').delete().in('return_id', returnIds);
-            const { error: delRetErr } = await supabase.from('pos_returns').delete().in('id', returnIds);
-            for (const e of [delRetLinesErr, delRetErr]) {
-              if (e && isNetworkOrTransientError(e)) throw new Error(`[NetworkError] ${e.message}`);
-            }
-            const retErr = delRetLinesErr || delRetErr;
-            if (retErr) {
-              console.error('[Sync] DELETE_RANGE retours partiel, rejeu programmé :', retErr.message);
-              success = false;
-              break;
-            }
-          }
-
-          // 3. Sessions de caisse de la plage
-          const { error: sessionDelErr } = await supabase
-            .from('pos_cash_sessions')
-            .delete()
-            .gte('opened_at', startIso)
-            .lte('opened_at', endIso);
-
-          if (sessionDelErr && isNetworkOrTransientError(sessionDelErr)) throw new Error(`[NetworkError] ${sessionDelErr.message}`);
-          if (sessionDelErr) {
-            console.error('[Sync] DELETE_RANGE sessions partiel, rejeu programmé :', sessionDelErr.message);
-            success = false;
-            break;
-          }
-
-          if (retFetchErr) {
-            console.error('[Sync] DELETE_RANGE lecture retours échouée :', retFetchErr.message);
-            success = false;
-            break;
-          }
-
-          for (const wid of pendingRangeWipeIds) processedIds.add(wid);
           success = true;
           break;
         }
@@ -3553,80 +3830,8 @@ export const processSyncQueue = async () => {
           break;
         }
         case 'INSERT_POS_RETURN': {
-          const { lines, exchangeLines, ...returnData } = action.payload;
-          // Anti-double-comptage au rejeu (idem entrées stock).
-          let returnPreTreated = false;
-          try {
-            const { data: preRet } = await supabase.from('pos_returns').select('status').eq('id', returnData.id).maybeSingle();
-            returnPreTreated = (preRet as any)?.status === 'Traité';
-          } catch {}
-          const { error } = await supabase.from('pos_returns').upsert([{
-            id: returnData.id, return_number: returnData.returnNumber,
-            transaction_id: isUuid(returnData.transactionId) ? returnData.transactionId : null,
-            session_id: isUuid(returnData.sessionId) ? returnData.sessionId : null,
-            date: returnData.date,
-            type: returnData.type, total_refund: returnData.totalRefund ?? 0,
-            total_exchange: returnData.totalExchange ?? 0,
-            amount_to_pay: returnData.amountToPay ?? 0,
-            refund_method: returnData.refundMethod || 'Espèces',
-            complement_transaction_id: isUuid(returnData.complementTransactionId) ? returnData.complementTransactionId : null,
-            status: returnData.status,
-            notes: returnData.notes || null,
-            created_by: isUuid(returnData.createdBy) ? returnData.createdBy : null
-          }], { onConflict: 'id' });
-          let linesOk = !error;
-          if (!error) {
-            const allLinesData: any[] = [];
-            if (lines && lines.length > 0) {
-              lines.forEach((l: any) => {
-                allLinesData.push({
-                  id: l.id || uuidv4(),
-                  return_id: returnData.id,
-                  product_id: isUuid(l.productId) ? l.productId : null,
-                  description: l.description,
-                  quantity: l.quantity,
-                  unit_price: l.unitPrice,
-                  total: l.total,
-                  reason: l.reason || 'Retour'
-                });
-              });
-            }
-            if (exchangeLines && exchangeLines.length > 0) {
-              exchangeLines.forEach((l: any) => {
-                allLinesData.push({
-                  id: l.id || uuidv4(),
-                  return_id: returnData.id,
-                  product_id: isUuid(l.productId) ? l.productId : null,
-                  description: l.description,
-                  quantity: l.quantity,
-                  unit_price: l.unitPrice,
-                  total: l.total,
-                  reason: 'Échange'
-                });
-              });
-            }
-            if (allLinesData.length > 0) {
-              const res = await upsertReturnLinesResilient(allLinesData);
-              if (!res.ok) linesOk = false;
-              if (res.neutralized.length > 0) console.warn('[Sync] Retour synchronisé avec lignes détachées :', res.neutralized.join(', '));
-            }
-            // Remontée stock serveur (M11) : retours réintègrent, échanges décrémentent (plancher 0),
-            // sauf rejeu (déjà Traité avant notre upsert).
-            if (returnData.status === 'Traité' && !returnPreTreated) {
-              for (const l of (lines || [])) {
-                if (!isUuid(l.productId) || !(Number(l.quantity) > 0)) continue;
-                const { error: stErr } = await supabase.rpc('increment_pos_stock', { p_product_id: l.productId, p_delta: Number(l.quantity) });
-                if (stErr) { console.error('[Sync] Stock retour non remonté :', stErr.message); linesOk = false; }
-              }
-              for (const l of (exchangeLines || [])) {
-                if (!isUuid(l.productId) || !(Number(l.quantity) > 0)) continue;
-                const { error: stErr } = await supabase.rpc('increment_pos_stock', { p_product_id: l.productId, p_delta: -Number(l.quantity) });
-                if (stErr) { console.error('[Sync] Stock échange non remonté :', stErr.message); linesOk = false; }
-              }
-            }
-          }
-          success = !error && linesOk ? checkResult(error) : false;
-          if (!success && error) console.error('[Sync] INSERT_POS_RETURN échoué :', error.message);
+          const res = await syncPosReturnToServer(action.payload);
+          success = res.ok;
           break;
         }
         case 'UPDATE_POS_RETURN': {
@@ -3679,12 +3884,21 @@ export const processSyncQueue = async () => {
             }
             // Miroir stock : passage à Traité → retours réintègrent, échanges décrémentent.
             if (data.status === 'Traité' && prevStatus !== 'Traité') {
-              const stockLines = allLinesData.length > 0 ? allLinesData.map((l: any) => ({ productId: l.product_id, quantity: l.quantity, exchange: l.reason === 'Échange' }))
+              const stockLines = allLinesData.length > 0 ? allLinesData.map((l: any) => ({ id: l.id, productId: l.product_id, quantity: l.quantity, exchange: l.reason === 'Échange' }))
                 : [...(lines || []).map((l: any) => ({ ...l, exchange: false })), ...(exchangeLines || []).map((l: any) => ({ ...l, exchange: true }))];
+              if (stockLines.length === 0) {
+                // Mise à jour de statut seul : lignes relues côté serveur.
+                const { data: srvLines, error: srvErr } = await supabase.from('pos_return_lines').select('id,product_id,quantity,reason').eq('return_id', id);
+                if (srvErr) throwIfTransient(srvErr);
+                for (const sl of (srvLines as any[]) || []) {
+                  stockLines.push({ id: sl.id, productId: sl.product_id, quantity: sl.quantity, exchange: sl.reason === 'Échange' });
+                }
+              }
               for (const l of stockLines) {
                 const pid = l.productId || l.product_id;
-                if (!isUuid(pid) || !(Number(l.quantity) > 0)) continue;
-                const { error: stErr } = await supabase.rpc('increment_pos_stock', { p_product_id: pid, p_delta: l.exchange ? -Number(l.quantity) : Number(l.quantity) });
+                if (!isUuid(pid) || !(Number(l.quantity) > 0) || !l.id) continue;
+                // Même op_id que l'insertion : jamais deux remontées pour une ligne.
+                const { error: stErr } = await applyServerStockDelta(`${l.exchange ? 'exch' : 'ret'}:${l.id}`, pid, l.exchange ? -Number(l.quantity) : Number(l.quantity), data.magasinId);
                 if (stErr) { console.error('[Sync] Stock retour (update) non remonté :', stErr.message); updOk = false; }
               }
             }
@@ -3870,7 +4084,7 @@ export const processSyncQueue = async () => {
           const mapped: any = { updated_at: new Date().toISOString() };
           if (data.photo !== undefined) mapped.photo = data.photo || null;
           if (data.name !== undefined) mapped.name = data.name;
-          if (data.pin !== undefined) mapped.pin = data.pin;
+          // PIN : jamais synchronisé (mot de passe Supabase Auth, cf. update-user-pin).
           if (data.role !== undefined) mapped.role = data.role;
           if (data.active !== undefined) mapped.active = data.active;
           if (data.serviceId !== undefined) mapped.service_id = data.serviceId || null;
@@ -4090,9 +4304,9 @@ export const processSyncQueue = async () => {
     console.error('[Sync] Écriture finale de file échouée :', e);
   }
   } finally {
-    syncLock = false;
+    // Verrou relâché par runExclusive.
   }
-};
+}
 
 // Démon de surveillance automatique et résilience en tâche de fond (Watchdog)
 if (typeof window !== 'undefined') {
@@ -4150,6 +4364,20 @@ export interface ReconciliationResult {
  * 30 min sont différées (anti-boucle) ; le mode manuel force le rejeu.
  */
 export const reconcileLocalPosDataWithCloud = async (opts?: { force?: boolean }): Promise<ReconciliationResult> => {
+  // Même verrou que la file (onglet + inter-onglets) : la réconciliation et la
+  // file ne poussent plus la même vente en parallèle.
+  const r = await runExclusive(() => reconcileLocalPosDataWithCloudInner(opts));
+  if (!r.ran || !r.result) {
+    return {
+      success: false, sessionsSynced: 0, transactionsSynced: 0, movementsSynced: 0, returnsSynced: 0,
+      errorsReplayed: 0, deferredCount: 0,
+      message: 'Une synchronisation est déjà en cours (cet onglet ou un autre). Réessayez dans quelques secondes.'
+    };
+  }
+  return r.result;
+};
+
+const reconcileLocalPosDataWithCloudInner = async (opts?: { force?: boolean }): Promise<ReconciliationResult> => {
   let sessionsSynced = 0;
   let transactionsSynced = 0;
   let movementsSynced = 0;
@@ -4217,7 +4445,7 @@ export const reconcileLocalPosDataWithCloud = async (opts?: { force?: boolean })
             if (carriedAttempts.size > 1000) carriedAttempts.clear();
             carriedAttempts.set(carryKey, attempts);
           }
-          await queueSyncAction(action.type, action.payload);
+          await queueSyncAction(action.type, action.payload, { processImmediately: false });
           errorsReplayed++;
         }
       }
@@ -4246,7 +4474,7 @@ export const reconcileLocalPosDataWithCloud = async (opts?: { force?: boolean })
             p => p?.id && !remoteIds.has(p.id) && isUuid(resolveProductUuid(p.id, p.reference))
           );
         for (const p of missing.slice(0, 100)) {
-          await queueSyncAction('INSERT_POS_PRODUCT', p);
+          await queueSyncAction('INSERT_POS_PRODUCT', p, { processImmediately: false });
           productsQueued++;
         }
         if (missing.length > 100) {
@@ -4258,235 +4486,119 @@ export const reconcileLocalPosDataWithCloud = async (opts?: { force?: boolean })
       console.warn('[SyncReconcile] Produits manquants :', e?.message || e);
     }
 
-    // 3. Synchroniser les sessions de caisse locales manquantes
-    const localSessions = (await db.posCashSessions.getItem<any[]>('data')) || [];
-    if (localSessions.length > 0) {
-      const remoteSessionIds = await fetchAllRemoteIds('pos_cash_sessions').catch(() => new Set<string>());
-      const missingSessions = localSessions.filter(s => !remoteSessionIds.has(s.id));
-
-      for (const s of missingSessions) {
-        const { error } = await supabase.from('pos_cash_sessions').upsert([{
-          id: s.id,
-          cashier_id: isUuid(s.cashierId) ? s.cashierId : null,
-          opened_at: s.openedAt,
-          closed_at: s.closedAt || null,
-          initial_fund: s.initialFund || 0,
-          final_amount: s.finalAmount || null,
-          expected_amount: s.expectedAmount || null,
-          difference: s.difference || null,
-          status: s.status || 'Ouverte'
-        }], { onConflict: 'id' });
-        if (!error) sessionsSynced++;
+    // Pierres tombales et file courante : jamais de re-push d'un élément purgé
+    // ni d'un élément déjà en file (la file s'en charge, sans doublon d'envoi).
+    const purges = await fetchPosPurges(true).catch(() => [] as PosPurge[]);
+    const queueNow: SyncAction[] = (await db.syncQueue.getItem<SyncAction[]>('queue')) || [];
+    const queuedIds = new Set(queueNow.map(a => a?.payload?.id).filter(Boolean));
+    // Un échec de lecture serveur n'est plus interprété comme « tout manque »
+    // (avant : catch → Set vide → re-push massif + double décrément).
+    const section = async (label: string, fn: () => Promise<void>) => {
+      try {
+        await fn();
+      } catch (e: any) {
+        partials.push(`${label} : ${String(e?.message || e).replace('[NetworkError] ', '')}`);
       }
-    }
+    };
 
-    // 4. Synchroniser les transactions locales manquantes
-    const localTxs = (await db.posTransactions.getItem<any[]>('data')) || [];
-    if (localTxs.length > 0) {
-      const remoteTxIds = await fetchAllRemoteIds('pos_transactions').catch(() => new Set<string>());
-      const missingTxs = localTxs.filter(t => !remoteTxIds.has(t.id));
+    // 3. Sessions : absentes du serveur, clôturées localement mais encore
+    // ouvertes côté serveur, ou sans magasin côté serveur.
+    await section('sessions', async () => {
+      const localSessions = (await db.posCashSessions.getItem<any[]>('data')) || [];
+      if (localSessions.length === 0) return;
+      const remoteSessions = await fetchAllRemoteRows('pos_cash_sessions', 'id,status,magasin_id');
+      const remoteById = new Map(remoteSessions.map((r: any) => [String(r.id), r]));
+      for (const sess of localSessions) {
+        if (!sess?.id || !isUuid(sess.id) || queuedIds.has(sess.id)) continue;
+        const remote: any = remoteById.get(sess.id);
+        if (!remote && isCoveredByPurge(sess.openedAt, sess.magasinId, purges)) continue;
+        const needsPush = !remote
+          || (sess.status === 'Fermée' && remote.status !== 'Fermée')
+          || (!remote.magasin_id && isUuid(sess.magasinId));
+        if (!needsPush) continue;
+        // Le handler pousse la ligne complète depuis l'état local.
+        await queueSyncAction('UPDATE_POS_CASH_SESSION', { id: sess.id }, { processImmediately: false });
+        sessionsSynced++;
+      }
+    });
 
-      for (const tx of missingTxs) {
-        // CORRIGÉ : applique le remappage fantôme → gardien avant tout upsert,
-        // sinon les doublons locaux sont repoussés avec l'ancien UUID.
+    // 4. Ventes locales absentes du serveur (même chemin que la file).
+    await section('ventes', async () => {
+      const localTxs = (await db.posTransactions.getItem<any[]>('data')) || [];
+      if (localTxs.length === 0) return;
+      const remoteTxIds = await fetchAllRemoteIds('pos_transactions');
+      for (const tx of localTxs) {
+        if (!tx?.id || remoteTxIds.has(tx.id) || queuedIds.has(tx.id)) continue;
+        if (isCoveredByPurge(tx.date, tx.magasinId, purges)) continue;
         const remappedTx = applyProductRemapToAction('INSERT_POS_TRANSACTION', tx);
-        const txSrc = remappedTx.drop ? null : remappedTx.payload;
-        if (!txSrc) continue;
-        const p_transaction = {
-          id: txSrc.id,
-          transaction_number: txSrc.transactionNumber,
-          cashier_id: isUuid(txSrc.cashierId) ? txSrc.cashierId : null,
-          session_id: isUuid(txSrc.sessionId) ? txSrc.sessionId : null,
-          date: txSrc.date,
-          subtotal: txSrc.subtotal,
-          discount_amount: txSrc.discountAmount || 0,
-          total: txSrc.total,
-          status: txSrc.status || 'Validée'
-        };
-        const p_lines = (txSrc.lines || []).map((l: any) => ({
-          id: l.id || uuidv4(),
-          transaction_id: txSrc.id,
-          product_id: resolveReconciledProductId(l.productId ?? l.product_id, l.reference),
-          description: l.description,
-          quantity: l.quantity,
-          unit_price: l.unitPrice,
-          discount_percent: l.discountPercent || 0,
-          discount_amount: l.discountAmount || 0,
-          total: l.total
-        }));
-        const p_payments = (txSrc.payments || []).map((p: any) => ({
-          id: p.id || uuidv4(),
-          transaction_id: txSrc.id,
-          method: p.method,
-          amount: p.amount,
-          reference: p.reference || null
-        }));
-
-        // Garde B7 : même blindage que le chemin nominal (produits inconnus → détachés,
-        // lignes insérées une par une pour ne plus perdre toute la vente sur une ligne).
+        if (remappedTx.drop) continue;
         try {
-          const serverIds = await fetchServerProductIds();
-          if (serverIds) {
-            const s = sanitizeSaleLines(p_lines, serverIds);
-            if (s.neutralized.length > 0) {
-              p_lines.splice(0, p_lines.length, ...s.lines);
-              console.warn('[Sync] Réconciliation : produits inconnus détachés :', s.neutralized.join(', '));
-            }
-          }
-        } catch { /* repli résilient ci-dessous */ }
-
-        const { error: rpcErr } = await supabase.rpc('process_pos_transaction', {
-          p_transaction, p_lines, p_payments, p_stock_entry: null, p_stock_entry_lines: null
-        });
-
-        if (rpcErr) {
-          const { error: insErr } = await supabase.from('pos_transactions').upsert([p_transaction], { onConflict: 'id' });
-          if (!insErr) {
-            let linesOk = true;
-            if (p_lines.length > 0) {
-              try {
-                const res = await upsertSaleLinesResilient(p_lines);
-                linesOk = res.ok;
-              } catch {
-                linesOk = false;
-              }
-            }
-            const { error: recPayErr } = p_payments.length > 0
-              ? await supabase.from('pos_payments').upsert(p_payments, { onConflict: 'id' })
-              : { error: null };
-            // CORRIGÉ : le repli réconciliation décrémentait jamais le stock
-            // (divergence nominal vs réconciliation). La tx étant absente du serveur,
-            // l'incrément est sûr (pas de double-comptage).
-            let stockOk = true;
-            if (linesOk && !recPayErr && p_transaction.status !== 'Annulée') {
-              for (const l of p_lines) {
-                if (!l.product_id || !(Number(l.quantity) > 0)) continue;
-                const { error: stErr } = await supabase.rpc('increment_pos_stock', { p_product_id: l.product_id, p_delta: -Number(l.quantity) });
-                if (stErr) { console.error('[Sync] Stock réconciliation non remonté :', stErr.message); stockOk = false; }
-              }
-            }
-            if (linesOk && !recPayErr && stockOk) {
-              transactionsSynced++;
-            } else {
-              console.error('[Sync] Reconciliation transaction partielle :', txSrc.id, linesOk ? 'lignes OK' : 'lignes en échec', recPayErr?.message);
-            }
-          }
-        } else {
-          transactionsSynced++;
+          const res = await syncPosTransactionToServer(remappedTx.payload);
+          if (res.ok) transactionsSynced++;
+          else partials.push(`vente ${tx.transactionNumber || tx.id} : incomplète`);
+        } catch (e: any) {
+          partials.push(`vente ${tx.transactionNumber || tx.id} : ${String(e?.message || e)}`);
+          if (String(e?.message || '').startsWith('[NetworkError]')) return;
         }
       }
-    }
+    });
 
-    // 5. Synchroniser les mouvements de stock manquants
-    const localMovements = (await db.posStockMovements.getItem<any[]>('data')) || [];
-    if (localMovements.length > 0) {
-      const remoteMovIds = await fetchAllRemoteIds('pos_stock_movements').catch(() => new Set<string>());
+    // 5. Mouvements de stock manquants (historique uniquement : le stock
+    // lui-même évolue par le journal idempotent).
+    await section('mouvements', async () => {
+      const localMovements = (await db.posStockMovements.getItem<any[]>('data')) || [];
+      if (localMovements.length === 0) return;
+      const remoteMovIds = await fetchAllRemoteIds('pos_stock_movements');
       const missingMovements = localMovements.filter(m => {
-        if (remoteMovIds.has(m.id)) return false;
+        if (!m?.id || remoteMovIds.has(m.id) || queuedIds.has(m.id)) return false;
         if (isRetiredServicePayload('INSERT_POS_STOCK_MOVEMENT', m)) return false;
         return isUuid(resolveReconciledProductId(m.productId, m.reference) ?? '');
       });
+      if (missingMovements.length === 0) return;
+      const payload = missingMovements.map(m => ({
+        id: m.id,
+        product_id: resolveReconciledProductId(m.productId, m.reference),
+        type: m.type,
+        quantity: m.quantity,
+        reference: m.reference || null,
+        date: m.date || new Date().toISOString(),
+        created_by: m.createdBy ? String(m.createdBy) : null,
+        notes: m.notes || null
+      }));
+      const { error: movErr } = await supabase.from('pos_stock_movements').upsert(payload, { onConflict: 'id' });
+      if (movErr) throwIfTransient(movErr);
+      if (!movErr) movementsSynced = missingMovements.length;
+      else partials.push(`mouvements : ${movErr.message}`);
+    });
 
-      if (missingMovements.length > 0) {
-        const payload = missingMovements.map(m => ({
-          id: m.id,
-          product_id: resolveReconciledProductId(m.productId, m.reference),
-          type: m.type,
-          quantity: m.quantity,
-          reference: m.reference || null,
-          date: m.date || new Date().toISOString(),
-          created_by: m.createdBy ? String(m.createdBy) : null,
-          notes: m.notes || null
-        }));
-        const { error: movErr } = await supabase.from('pos_stock_movements').upsert(payload, { onConflict: 'id' });
-        if (!movErr) movementsSynced = missingMovements.length;
-      }
-    }
-
-    // 6. Synchroniser les retours manquants
-    const localReturns = (await db.posReturns.getItem<any[]>('data')) || [];
-    if (localReturns.length > 0) {
-      const remoteRetIds = await fetchAllRemoteIds('pos_returns').catch(() => new Set<string>());
-      const missingReturns = localReturns.filter(r => !remoteRetIds.has(r.id));
-
-      for (const ret of missingReturns) {
-        const { error: retErr } = await supabase.from('pos_returns').upsert([{
-          id: ret.id,
-          return_number: ret.returnNumber,
-          transaction_id: isUuid(ret.transactionId) ? ret.transactionId : null,
-          date: ret.date,
-          type: ret.type,
-          total_refund: ret.totalRefund ?? 0,
-          total_exchange: ret.totalExchange ?? 0,
-          status: ret.status,
-          notes: ret.notes || null,
-          created_by: isUuid(ret.createdBy) ? ret.createdBy : null
-        }], { onConflict: 'id' });
-        
-        if (!retErr) {
-          const allLinesData: any[] = [];
-          if (ret.lines && ret.lines.length > 0) {
-            ret.lines.forEach((l: any) => {
-              allLinesData.push({
-                id: l.id || uuidv4(),
-                return_id: ret.id,
-                product_id: resolveReconciledProductId(l.productId, l.reference),
-                description: l.description,
-                quantity: l.quantity,
-                unit_price: l.unitPrice,
-                total: l.total,
-                reason: l.reason || 'Retour'
-              });
-            });
-          }
-          if (ret.exchangeLines && ret.exchangeLines.length > 0) {
-            ret.exchangeLines.forEach((l: any) => {
-              allLinesData.push({
-                id: l.id || uuidv4(),
-                return_id: ret.id,
-                product_id: resolveReconciledProductId(l.productId, l.reference),
-                description: l.description,
-                quantity: l.quantity,
-                unit_price: l.unitPrice,
-                total: l.total,
-                reason: 'Échange'
-              });
-            });
-          }
-          if (allLinesData.length > 0) {
-            try {
-              const res = await upsertReturnLinesResilient(allLinesData);
-              if (!res.ok) {
-                partials.push(`retour ${ret.returnNumber || ret.id} : lignes en échec`);
-                continue;
-              }
-            } catch {
-              partials.push(`retour ${ret.returnNumber || ret.id} : lignes en échec`);
-              continue;
-            }
-          }
-          // CORRIGÉ : stock réintégré pour les retours Traités manquants
-          // (retours + / échanges −), comme le chemin nominal.
-          if (ret.status === 'Traité') {
-            for (const l of allLinesData) {
-              if (!l.product_id || !(Number(l.quantity) > 0)) continue;
-              const delta = l.reason === 'Échange' ? -Number(l.quantity) : Number(l.quantity);
-              const { error: stErr } = await supabase.rpc('increment_pos_stock', { p_product_id: l.product_id, p_delta: delta });
-              if (stErr) { partials.push(`retour ${ret.returnNumber || ret.id} : stock en échec`); break; }
-            }
-          }
-          returnsSynced++;
+    // 6. Retours manquants (tous les champs : session, remboursement, complément).
+    await section('retours', async () => {
+      const localReturns = (await db.posReturns.getItem<any[]>('data')) || [];
+      if (localReturns.length === 0) return;
+      const remoteRetIds = await fetchAllRemoteIds('pos_returns');
+      for (const ret of localReturns) {
+        if (!ret?.id || remoteRetIds.has(ret.id) || queuedIds.has(ret.id)) continue;
+        if (isCoveredByPurge(ret.date, ret.magasinId, purges)) continue;
+        const remappedRet = applyProductRemapToAction('INSERT_POS_RETURN', ret);
+        if (remappedRet.drop) continue;
+        try {
+          const res = await syncPosReturnToServer(remappedRet.payload);
+          if (res.ok) returnsSynced++;
+          else partials.push(`retour ${ret.returnNumber || ret.id} : incomplet`);
+        } catch (e: any) {
+          partials.push(`retour ${ret.returnNumber || ret.id} : ${String(e?.message || e)}`);
+          if (String(e?.message || '').startsWith('[NetworkError]')) return;
         }
       }
-    }
+    });
 
-    // 7. Synchroniser les entrées de stock manquantes
-    const localEntries = (await db.posStockEntries.getItem<any[]>('data')) || [];
-    if (localEntries.length > 0) {
-      const remoteEntryIds = await fetchAllRemoteIds('pos_stock_entries').catch(() => new Set<string>());
-      const missingEntries = localEntries.filter(e => !remoteEntryIds.has(e.id));
-
-      for (const entry of missingEntries) {
+    // 7. Entrées de stock manquantes (stock : même op_id que la file).
+    await section('entrées', async () => {
+      const localEntries = (await db.posStockEntries.getItem<any[]>('data')) || [];
+      if (localEntries.length === 0) return;
+      const remoteEntryIds = await fetchAllRemoteIds('pos_stock_entries');
+      for (const entry of localEntries) {
+        if (!entry?.id || remoteEntryIds.has(entry.id) || queuedIds.has(entry.id)) continue;
         const { error: entErr } = await supabase.from('pos_stock_entries').upsert([{
           id: entry.id,
           reference: entry.reference,
@@ -4497,51 +4609,50 @@ export const reconcileLocalPosDataWithCloud = async (opts?: { force?: boolean })
           notes: entry.notes || null,
           created_by: isUuid(entry.createdBy) ? entry.createdBy : null
         }], { onConflict: 'id' });
-
-        if (!entErr && entry.lines && entry.lines.length > 0) {
-          const linesData = entry.lines.map((l: any) => ({
-            id: l.id || uuidv4(),
-            entry_id: entry.id,
-            product_id: resolveReconciledProductId(l.productId, l.reference),
-            quantity: l.quantity,
-            purchase_price: l.purchasePrice,
-            total: l.total
-          }));
-          // Ligne par ligne : une ligne au produit inconnu est détachée, les autres passent.
-          let entryLinesOk = true;
-          for (const line of linesData) {
-            const { error: oneErr } = await supabase.from('pos_stock_entry_lines').upsert([line], { onConflict: 'id' });
-            if (!oneErr) continue;
-            if (/foreign key|clé étrangère|violates foreign|product_id/i.test(oneErr.message || '')) {
-              const { error: retryErr } = await supabase.from('pos_stock_entry_lines').upsert([{ ...line, product_id: null }], { onConflict: 'id' });
-              if (!retryErr) {
-                console.warn('[Sync] Ligne entrée détachée du produit inconnu :', line.id);
-                continue;
-              }
-            }
-            console.error('[Sync] Reconciliation entree partielle :', entry.id, oneErr.message);
-            entryLinesOk = false;
+        if (entErr) {
+          throwIfTransient(entErr);
+          partials.push(`entrée ${entry.reference || entry.id} : ${entErr.message}`);
+          continue;
+        }
+        if (!entry.lines || entry.lines.length === 0) continue;
+        const linesData = entry.lines.map((l: any) => ({
+          id: l.id || uuidv4(),
+          entry_id: entry.id,
+          product_id: resolveReconciledProductId(l.productId, l.reference),
+          quantity: l.quantity,
+          purchase_price: l.purchasePrice,
+          total: l.total
+        }));
+        let entryLinesOk = true;
+        for (const line of linesData) {
+          const { error: oneErr } = await supabase.from('pos_stock_entry_lines').upsert([line], { onConflict: 'id' });
+          if (!oneErr) continue;
+          throwIfTransient(oneErr);
+          if (isForeignKeyError(oneErr)) {
+            const { error: retryErr } = await supabase.from('pos_stock_entry_lines').upsert([{ ...line, product_id: null }], { onConflict: 'id' });
+            if (!retryErr) continue;
           }
-          if (!entryLinesOk) partials.push(`entrée ${entry.reference || entry.id} : lignes en échec`);
-          // CORRIGÉ : stock incrémenté pour les entrées Validées manquantes.
-          else if (entry.status === 'Validé') {
-            for (const line of linesData) {
-              if (!line.product_id || !(Number(line.quantity) > 0)) continue;
-              const { error: stErr } = await supabase.rpc('increment_pos_stock', { p_product_id: line.product_id, p_delta: Number(line.quantity) });
-              if (stErr) { partials.push(`entrée ${entry.reference || entry.id} : stock en échec`); break; }
-            }
+          entryLinesOk = false;
+        }
+        if (!entryLinesOk) {
+          partials.push(`entrée ${entry.reference || entry.id} : lignes en échec`);
+        } else if (entry.status === 'Validé') {
+          for (const line of linesData) {
+            if (!line.product_id || !(Number(line.quantity) > 0)) continue;
+            const { error: stErr } = await applyServerStockDelta(`entry:${line.id}`, line.product_id, Number(line.quantity), entry.magasinId);
+            if (stErr) { throwIfTransient(stErr); partials.push(`entrée ${entry.reference || entry.id} : stock en échec`); break; }
           }
         }
       }
-    }
+    });
 
-    // 8. Synchroniser les inventaires manquants
-    const localInventories = (await db.posInventories.getItem<any[]>('data')) || [];
-    if (localInventories.length > 0) {
-      const remoteInvIds = await fetchAllRemoteIds('pos_inventories').catch(() => new Set<string>());
-      const missingInvs = localInventories.filter(i => !remoteInvIds.has(i.id));
-
-      for (const inv of missingInvs) {
+    // 8. Inventaires manquants (ajustement : même op_id que la file).
+    await section('inventaires', async () => {
+      const localInventories = (await db.posInventories.getItem<any[]>('data')) || [];
+      if (localInventories.length === 0) return;
+      const remoteInvIds = await fetchAllRemoteIds('pos_inventories');
+      for (const inv of localInventories) {
+        if (!inv?.id || remoteInvIds.has(inv.id) || queuedIds.has(inv.id)) continue;
         const { error: invErr } = await supabase.from('pos_inventories').upsert([{
           id: inv.id,
           reference: inv.reference,
@@ -4550,37 +4661,46 @@ export const reconcileLocalPosDataWithCloud = async (opts?: { force?: boolean })
           notes: inv.notes || null,
           created_by: isUuid(inv.createdBy) ? inv.createdBy : null
         }], { onConflict: 'id' });
-
-        if (!invErr && inv.lines && inv.lines.length > 0) {
-          const linesData = inv.lines.map((l: any) => ({
-            id: l.id || uuidv4(),
-            inventory_id: inv.id,
-            product_id: resolveReconciledProductId(l.productId, l.reference),
-            expected_qty: l.expectedQty,
-            counted_qty: l.countedQty,
-            difference: l.difference
-          }));
-          let invLinesOk = true;
-          for (const line of linesData) {
-            const { error: oneErr } = await supabase.from('pos_inventory_lines').upsert([line], { onConflict: 'id' });
-            if (!oneErr) continue;
-            if (/foreign key|clé étrangère|violates foreign|product_id/i.test(oneErr.message || '')) {
-              const { error: retryErr } = await supabase.from('pos_inventory_lines').upsert([{ ...line, product_id: null }], { onConflict: 'id' });
-              if (!retryErr) {
-                console.warn('[Sync] Ligne inventaire détachée du produit inconnu :', line.id);
-                continue;
-              }
-            }
-            console.error('[Sync] Reconciliation inventaire partielle :', inv.id, oneErr.message);
-            invLinesOk = false;
+        if (invErr) {
+          throwIfTransient(invErr);
+          partials.push(`inventaire ${inv.reference || inv.id} : ${invErr.message}`);
+          continue;
+        }
+        if (!inv.lines || inv.lines.length === 0) continue;
+        const linesData = inv.lines.map((l: any) => ({
+          id: l.id || uuidv4(),
+          inventory_id: inv.id,
+          product_id: resolveReconciledProductId(l.productId, l.reference),
+          expected_qty: l.expectedQty,
+          counted_qty: l.countedQty,
+          difference: l.difference
+        }));
+        let invLinesOk = true;
+        for (const line of linesData) {
+          const { error: oneErr } = await supabase.from('pos_inventory_lines').upsert([line], { onConflict: 'id' });
+          if (!oneErr) continue;
+          throwIfTransient(oneErr);
+          if (isForeignKeyError(oneErr)) {
+            const { error: retryErr } = await supabase.from('pos_inventory_lines').upsert([{ ...line, product_id: null }], { onConflict: 'id' });
+            if (!retryErr) continue;
           }
-          if (!invLinesOk) partials.push(`inventaire ${inv.reference || inv.id} : lignes en échec`);
+          invLinesOk = false;
+        }
+        if (!invLinesOk) {
+          partials.push(`inventaire ${inv.reference || inv.id} : lignes en échec`);
+        } else if (inv.status === 'Terminé') {
+          for (const line of linesData) {
+            const delta = Number(line.difference ?? ((Number(line.counted_qty) || 0) - (Number(line.expected_qty) || 0)));
+            if (!line.product_id || !delta) continue;
+            const { error: stErr } = await applyServerStockDelta(`inv:${line.id}`, line.product_id, delta, inv.magasinId);
+            if (stErr) { throwIfTransient(stErr); partials.push(`inventaire ${inv.reference || inv.id} : stock en échec`); break; }
+          }
         }
       }
-    }
+    });
 
-    // 9. Traiter toute file d'attente restante
-    await processSyncQueue();
+    // 9. Traiter toute file d'attente restante (dans le même verrou).
+    await processSyncQueueInner();
 
     if (partials.length > 0) {
       return {

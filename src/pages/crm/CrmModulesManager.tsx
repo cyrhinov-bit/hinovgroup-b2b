@@ -187,10 +187,9 @@ export default function CrmModulesManager() {
     );
   }
 
-  // Les comptes POS purs et Encaisseurs ne relèvent pas de la gestion des modules CRM.
   const eligibleUsers = users.filter(u => {
     if (u.active === false) return false;
-    if (['Caissier', 'Gerant', 'Encaisseur'].includes(u.role)) return false;
+    if (!CRM_MODULES.some(mod => canManageModule(mod.key, u.role))) return false;
     const matchSearch = u.name.toLowerCase().includes(search.toLowerCase()) || u.email.toLowerCase().includes(search.toLowerCase());
     const matchRole = roleFilter === 'ALL' || u.role === roleFilter;
     const matchService = serviceFilter === 'ALL' || u.serviceId === serviceFilter;
@@ -329,6 +328,14 @@ export default function CrmModulesManager() {
               <option value="Commercial">Commerciaux</option>
               <option value="Directeur">Directeurs</option>
               <option value="Directeur adjoint">Directeurs adjoints</option>
+              {currentUser?.role === 'SuperAdmin' && (
+                <>
+                  <option value="Gerant">Gérants</option>
+                  <option value="Caissier">Caissiers</option>
+                  <option value="Encaisseur">Encaisseurs</option>
+                  <option value="SuperAdmin">SuperAdmin</option>
+                </>
+              )}
             </select>
           </div>
 

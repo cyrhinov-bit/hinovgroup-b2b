@@ -3,6 +3,9 @@ export type CrmRole =
   | 'Directeur adjoint'
   | 'Responsable'
   | 'Commercial'
+  | 'Gerant'
+  | 'Caissier'
+  | 'Encaisseur'
   | 'SuperAdmin';
 
 export type CrmModuleKey =
@@ -26,6 +29,20 @@ const DIRECTION: readonly CrmRole[] = ['Directeur', 'Directeur adjoint', 'SuperA
 const DIRECTION_AND_RESPONSABLE: readonly CrmRole[] = [...DIRECTION, 'Responsable'];
 const OPERATIONAL_CRM: readonly CrmRole[] = [...DIRECTION_AND_RESPONSABLE, 'Commercial'];
 const PROSPECT_ROLES: readonly CrmRole[] = ['Commercial', 'Responsable'];
+export const CRM_USER_MODULE_ROLES: readonly CrmRole[] = [
+  'Directeur',
+  'Directeur adjoint',
+  'Responsable',
+  'Commercial',
+  'Gerant',
+  'Caissier',
+  'Encaisseur',
+  'SuperAdmin',
+];
+
+export function isCrmUserModuleRole(role: string): boolean {
+  return CRM_USER_MODULE_ROLES.some(allowedRole => allowedRole === role);
+}
 
 export const CRM_USER_GRANT_MODULES = [
   'crmProspectsEnabled',
@@ -40,8 +57,8 @@ export function isCrmUserGrantModule(moduleKey: string): moduleKey is CrmUserGra
 
 export const CRM_MODULE_ACCESS = {
   crmProspectsEnabled: PROSPECT_ROLES,
-  crmCallCenterEnabled: PROSPECT_ROLES,
-  crmAppointmentsEnabled: PROSPECT_ROLES,
+  crmCallCenterEnabled: CRM_USER_MODULE_ROLES,
+  crmAppointmentsEnabled: CRM_USER_MODULE_ROLES,
   crmPrestationsEnabled: OPERATIONAL_CRM,
   crmCaisseEnabled: DIRECTION_AND_RESPONSABLE,
   crmMaintenanceEnabled: DIRECTION_AND_RESPONSABLE,

@@ -448,3 +448,8 @@ entrypoint = "./functions/encaissement-calcul/index.ts"
 enabled = true
 verify_jwt = true
 entrypoint = "./functions/encaissement-planification/index.ts"
+
+[functions.update-user-pin]
+enabled = true
+verify_jwt = true
+entrypoint = "./functions/update-user-pin/index.ts"

@@ -14,7 +14,7 @@ export interface SharedUser {
   email: string;
   role: 'Directeur' | 'Responsable' | 'Commercial' | 'Gerant' | 'Caissier';
   serviceId?: string;
-  pin: string;
+  pin?: string;
   lastLogin: string;
   active: boolean;
 }

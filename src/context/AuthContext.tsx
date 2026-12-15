@@ -1,8 +1,8 @@
-import { createContext, useContext, useState, useEffect, useRef } from 'react';
+import { createContext, useContext, useState, useEffect, useRef, useCallback } from 'react';
 import type { ReactNode } from 'react';
 import { isValidPin, normalizeEmail } from '@/shared';
 import { supabase } from '../lib/supabase';
-import { queueSyncAction } from '../lib/sync';
+import { rememberOfflinePin, verifyOfflinePin, migrateLegacyCachedPins } from '../lib/offlinePin';
 import { loadUserGeminiKey } from '../lib/geminiKey';
 import type { User } from './AppContext';
 import { getUserThemeColor, applyTheme } from '../lib/theme';
@@ -45,17 +45,37 @@ async function hydrateGeminiKey(userId: string): Promise<void> {
   }
 }
 
+// Le profil de session est persisté SANS le PIN : il était stocké en clair dans
+// localStorage et réutilisé comme mot de passe Supabase pour une reconnexion
+// silencieuse (lisible par toute extension / tout script de la page).
+function persistAuthUser(user: any): void {
+  try {
+    if (!user) return;
+    const { pin: _pin, ...safeUser } = user;
+    localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(safeUser));
+  } catch { /* stockage indisponible : non bloquant */ }
+}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
   // Récupération synchrone immédiate du dernier profil connecté pour un démarrage 0ms
   const [currentUser, setCurrentUser] = useState<User | null>(() => {
     try {
       const saved = localStorage.getItem(AUTH_STORAGE_KEY);
-      return saved ? JSON.parse(saved) : null;
+      const parsed = saved ? JSON.parse(saved) : null;
+      // Migration : purge d'un PIN stocké par une version antérieure.
+      if (parsed && parsed.pin !== undefined) persistAuthUser(parsed);
+      return parsed;
     } catch {
       return null;
     }
   });
   
+  // Migration unique : les PIN en clair du cache local deviennent des
+  // vérificateurs hachés (connexion hors-ligne conservée), puis sont effacés.
+  useEffect(() => {
+    void migrateLegacyCachedPins();
+  }, []);
+
   // Si un profil était déjà en cache, l'application est immédiatement interactive
   const [loading, setLoading] = useState<boolean>(() => {
     try {
@@ -177,7 +197,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           email: data.email,
           role: data.role as User['role'],
           serviceId: data.service_id,
-          pin: data.pin,
           lastLogin: data.last_login,
           active: data.active !== false,
           photo: data.photo || undefined,
@@ -206,7 +225,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
         await hydrateGeminiKey(userId);
         setCurrentUser(userObj);
-        localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(userObj));
+        persistAuthUser(userObj);
         setLoading(false);
         return;
       }
@@ -238,7 +257,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         const cachedUser = cachedUsers.find(u => u.id === userId);
         if (cachedUser) {
           setCurrentUser(cachedUser);
-          localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(cachedUser));
+          persistAuthUser(cachedUser);
           setLoading(false);
           return;
         }
@@ -277,11 +296,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             return { success: false, error: 'Ce compte a été désactivé.' };
           }
 
-          if (matchedUser.pin && matchedUser.pin === cleanPin) {
+          // Vérificateur haché propre au poste (plus aucun PIN en clair en cache).
+          await migrateLegacyCachedPins();
+          const offlineOk = await verifyOfflinePin(matchedUser.id, cleanPin);
+          if (offlineOk === null) {
+            return { success: false, error: 'Première connexion sur ce poste : une connexion Internet est nécessaire.' };
+          }
+          if (offlineOk) {
             console.log('[AuthContext] Connexion hors-ligne réussie pour :', matchedUser.name);
             logoutRequestedRef.current = false;
             setCurrentUser(matchedUser);
-            localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(matchedUser));
+            persistAuthUser(matchedUser);
             setLoading(false);
             return { success: true };
           } else {
@@ -368,7 +393,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           email: profile.email,
           role: profile.role as User['role'],
           serviceId: profile.service_id,
-          pin: profile.pin,
           lastLogin: new Date().toISOString(),
           active: profile.active !== false,
           photo: profile.photo || undefined,
@@ -397,7 +421,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         await hydrateGeminiKey(profile.id);
         logoutRequestedRef.current = false;
         setCurrentUser(userObj);
-        localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(userObj));
+        persistAuthUser(userObj);
+        // PIN validé par Supabase : vérificateur haché pour la reconnexion hors-ligne.
+        void rememberOfflinePin(profile.id, cleanPin);
       }
 
       setLoading(false);
@@ -433,7 +459,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       name: role === 'Caissier' ? 'Caissier Test' : role === 'Gerant' ? 'Gérant Test' : role + ' Test',
       email: 'test@hinov.com',
       role,
-      pin: '000000',
       lastLogin: new Date().toISOString(),
       active: true,
       posReturnsEnabled: true,
@@ -455,7 +480,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       crmAppointmentsEnabled: false,
     };
     setCurrentUser(testUser);
-    localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(testUser));
+    persistAuthUser(testUser);
     setLoading(false);
   };
 
@@ -479,46 +504,39 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const updatePin = async (currentPin: string, newPin: string): Promise<{ success: boolean; error?: string }> => {
     if (!currentUser) return { success: false, error: 'Non connecté' };
     if (!isValidPin(newPin)) return { success: false, error: 'Le nouveau PIN doit contenir exactement 6 chiffres.' };
-    if (currentPin !== currentUser.pin) return { success: false, error: 'Code PIN actuel incorrect.' };
-
-    const updatedUser = { ...currentUser, pin: newPin };
-    setCurrentUser(updatedUser);
-    localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(updatedUser));
-
-    // Mettre à jour en local dans db.profiles
+    // Le PIN est le mot de passe Supabase Auth : il ne se change qu'en ligne,
+    // via l'Edge Function qui vérifie le PIN actuel (plus de copie en clair dans
+    // profiles ni de changement local hors-ligne qui divergeait du serveur).
+    if (!navigator.onLine) return { success: false, error: 'Connexion Internet requise pour changer le code PIN.' };
     try {
-      const { db } = await import('../lib/db');
-      const cached = (await db.profiles.getItem<User[]>('data')) || [];
-      const updated = cached.map(u => u.id === currentUser.id ? updatedUser : u);
-      await db.profiles.setItem('data', updated);
-    } catch {}
-
-    // Synchronisation en ligne si disponible (les deux stores doivent rester coherents)
-    if (navigator.onLine) {
-      try {
-        const { error: authErr } = await supabase.auth.updateUser({ password: newPin });
-        if (authErr) throw authErr;
-        const { error: pinErr } = await supabase.from('profiles').update({ pin: newPin }).eq('id', currentUser.id);
-        if (pinErr) throw pinErr;
-      } catch (err) {
-        console.warn('[AuthContext] Synchro nouveau PIN serveur en attente :', err);
-        await queueSyncAction('UPDATE_PROFILE', { id: currentUser.id, pin: newPin }).catch(() => {});
-        return { success: false, error: 'PIN modifié localement, synchronisation serveur en attente. Reconnectez-vous pour finaliser.' };
-      }
-    } else {
-      await queueSyncAction('UPDATE_PROFILE', { id: currentUser.id, pin: newPin }).catch(() => {});
+      const { data: { session } } = await supabase.auth.getSession();
+      if (!session) return { success: false, error: 'Session expirée. Reconnectez-vous puis réessayez.' };
+      const res = await fetch(`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/update-user-pin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session.access_token}` },
+        body: JSON.stringify({ currentPin: currentPin.trim(), newPin: newPin.trim() }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) return { success: false, error: body?.error || 'Changement de PIN refusé par le serveur.' };
+    } catch (err: any) {
+      console.warn('[AuthContext] Changement de PIN impossible :', err);
+      return { success: false, error: 'Serveur injoignable : le PIN n\u2019a pas été modifié.' };
     }
+    await rememberOfflinePin(currentUser.id, newPin.trim());
     return { success: true };
   };
 
-  const updateCurrentUser = (updates: Partial<User>) => {
+  const updateCurrentUser = useCallback((updates: Partial<User>) => {
     setCurrentUser(prev => {
       if (!prev) return null;
+      const entries = Object.entries(updates) as [keyof User, User[keyof User]][];
+      const changed = entries.some(([key, val]) => prev[key] !== val);
+      if (!changed) return prev;
       const next = { ...prev, ...updates };
-      localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(next));
+      persistAuthUser(next);
       return next;
     });
-  };
+  }, []);
 
   return (
     <AuthContext.Provider value={{ currentUser, loading, login, loginAsTestUser, logout, updatePin, updateCurrentUser }}>

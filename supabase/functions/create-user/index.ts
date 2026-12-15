@@ -63,9 +63,14 @@ serve(async (req: Request) => {
       crmSupFacturesEnabled?: boolean;
       crmReportsEnabled?: boolean;
       crmTeamReportsEnabled?: boolean;
+      crmMenuOrderEnabled?: boolean;
+      crmProspectsEnabled?: boolean;
+      crmCallCenterEnabled?: boolean;
+      crmAppointmentsEnabled?: boolean;
     }
 
-    const { email, pin, name, role, posRole, serviceId, posReturnsEnabled, posCatalogueEnabled, posSupplyEnabled, posInventoryEnabled, posStockEnabled, crmPrestationsEnabled, crmCaisseEnabled, crmMaintenanceEnabled, crmStocksEnabled, crmTiersEnabled, crmCommerciauxEnabled, crmCommissionsEnabled, crmFacturationEnabled, crmSupFacturesEnabled, crmReportsEnabled, crmTeamReportsEnabled } = await req.json() as CreateUserPayload
+    const { email, pin, name, role, posRole, serviceId, posReturnsEnabled, posCatalogueEnabled, posSupplyEnabled, posInventoryEnabled, posStockEnabled, crmPrestationsEnabled, crmCaisseEnabled, crmMaintenanceEnabled, crmStocksEnabled, crmTiersEnabled, crmCommerciauxEnabled, crmCommissionsEnabled, crmFacturationEnabled, crmSupFacturesEnabled, crmReportsEnabled, crmTeamReportsEnabled, crmMenuOrderEnabled, crmProspectsEnabled, crmCallCenterEnabled, crmAppointmentsEnabled } = await req.json() as CreateUserPayload
+    const canGrantCrmModules = callerRole === 'SuperAdmin'
 
     // Autorisations
     if (role === 'SuperAdmin') throw new Error('Impossible de créer un SuperAdmin')
@@ -101,7 +106,7 @@ serve(async (req: Request) => {
         email,
         name,
         role,
-        pin,
+        // PIN : uniquement mot de passe Supabase Auth (haché), plus de copie en clair.
         pos_role: posRole || null,
         service_id: serviceId || null,
         active: true,
@@ -120,7 +125,11 @@ serve(async (req: Request) => {
         crm_facturation_enabled: crmFacturationEnabled === true,
         crm_sup_factures_enabled: crmSupFacturesEnabled === true,
         crm_reports_enabled: crmReportsEnabled === true,
-        crm_team_reports_enabled: crmTeamReportsEnabled === true
+        crm_team_reports_enabled: crmTeamReportsEnabled === true,
+        crm_menu_order_enabled: crmMenuOrderEnabled === true,
+        crm_prospects_enabled: canGrantCrmModules && crmProspectsEnabled === true,
+        crm_call_center_enabled: canGrantCrmModules && crmCallCenterEnabled === true,
+        crm_appointments_enabled: canGrantCrmModules && crmAppointmentsEnabled === true
       }])
 
     if (profileError) {
@@ -130,7 +139,7 @@ serve(async (req: Request) => {
     }
 
     return new Response(
-      JSON.stringify({ id: newUserId, name, email, role, posRole, serviceId, posReturnsEnabled, posCatalogueEnabled, posSupplyEnabled, posInventoryEnabled, posStockEnabled, crmPrestationsEnabled, crmCaisseEnabled, crmMaintenanceEnabled, crmStocksEnabled, crmTiersEnabled, crmCommerciauxEnabled, crmCommissionsEnabled, crmFacturationEnabled, crmSupFacturesEnabled, crmReportsEnabled, crmTeamReportsEnabled }),
+      JSON.stringify({ id: newUserId, name, email, role, posRole, serviceId, posReturnsEnabled, posCatalogueEnabled, posSupplyEnabled, posInventoryEnabled, posStockEnabled, crmPrestationsEnabled, crmCaisseEnabled, crmMaintenanceEnabled, crmStocksEnabled, crmTiersEnabled, crmCommerciauxEnabled, crmCommissionsEnabled, crmFacturationEnabled, crmSupFacturesEnabled, crmReportsEnabled, crmTeamReportsEnabled, crmMenuOrderEnabled, crmProspectsEnabled: canGrantCrmModules && crmProspectsEnabled === true, crmCallCenterEnabled: canGrantCrmModules && crmCallCenterEnabled === true, crmAppointmentsEnabled: canGrantCrmModules && crmAppointmentsEnabled === true }),
       { headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
     )
   } catch (error: any) {

@@ -407,7 +407,7 @@ export function Topbar({ onToggleMenu }: { onToggleMenu?: () => void }) {
                     {showCurrent ? <EyeOff size={16} /> : <Eye size={16} />}
                   </button>
                 </div>
-                <span className="pin-hint">Code à 4 ou 6 chiffres utilisé pour votre session</span>
+                <span className="pin-hint">Code à 6 chiffres (connexion Internet requise pour le modifier)</span>
               </div>
 
               {/* Nouveau PIN */}

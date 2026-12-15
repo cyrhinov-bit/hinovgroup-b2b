@@ -55,7 +55,10 @@ export default function PosCash() {
     }).length
   );
 
-  const validTx = posTransactions.filter(t => t.status === 'Validée');
+  // Tiroir-caisse : une vente « Retournée » a bien été encaissée ; son
+  // remboursement est soustrait séparément. L'exclure retirait la vente ET son
+  // remboursement (écart négatif fictif égal au montant de la vente).
+  const validTx = posTransactions.filter(t => t.status === 'Validée' || t.status === 'Retournée');
 
   // Seule la part encaissée en espèces (ou mixte) doit apparaître dans la caisse physique.
   // Les paiements Mobile Money ne passent pas par le tiroir-caisse physique.

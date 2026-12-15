@@ -271,7 +271,8 @@ export default function PosFinance() {
     }
     setIsPurging(true);
     try {
-      await deletePosMovementsByDateRange(purgeStartDate, purgeEndDate);
+      // Même périmètre magasin que l'aperçu affiché (avant : purge de tous les magasins).
+      await deletePosMovementsByDateRange(purgeStartDate, purgeEndDate, selectedMagasinId);
       toast.success(`Mouvements du ${purgeStartDate} au ${purgeEndDate} supprimés avec succès.`);
       setShowPurgeModal(false);
       setConfirmPurgeCheck(false);

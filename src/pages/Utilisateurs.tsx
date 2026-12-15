@@ -1,9 +1,11 @@
 import React, { useState } from 'react';
-import { Plus, Edit2, UserX, Power, CheckCircle, AlertTriangle, Shield } from 'lucide-react';
+import { Plus, Edit2, UserX, Power, CheckCircle, AlertTriangle, Shield, KeyRound } from 'lucide-react';
+import { supabase } from '../lib/supabase';
 import { useAppContext } from '../context/AppContext';
 import { useConfirm } from '../components/ConfirmModal';
 import { useAuth } from '../context/AuthContext';
 import type { User } from '../context/AppContext';
+import { isCrmUserModuleRole } from '../config/crmModuleAccess';
 
 export function Utilisateurs() {
   const { users: rawUsers, services, addUser, updateUser, toggleUserStatus, deleteUser } = useAppContext();
@@ -33,6 +35,9 @@ export function Utilisateurs() {
     posRole: '',
     serviceId: '',
     pin: '',
+    crmProspectsEnabled: false,
+    crmCallCenterEnabled: false,
+    crmAppointmentsEnabled: false,
   });
 
   const [editForm, setEditForm] = useState({
@@ -74,7 +79,12 @@ export function Utilisateurs() {
             crmCommissionsEnabled: true, crmFacturationEnabled: true,
             // Factures Fournisseurs : actif par défaut pour la Direction uniquement
             crmSupFacturesEnabled: ['Directeur', 'Directeur adjoint', 'SuperAdmin'].includes(newUser.role)
-          })
+          }),
+      ...(currentUser?.role === 'SuperAdmin' ? {
+        crmProspectsEnabled: ['Commercial', 'Responsable'].includes(newUser.role) && newUser.crmProspectsEnabled,
+        crmCallCenterEnabled: isCrmUserModuleRole(newUser.role) && newUser.crmCallCenterEnabled,
+        crmAppointmentsEnabled: isCrmUserModuleRole(newUser.role) && newUser.crmAppointmentsEnabled,
+      } : {}),
     });
     setShowForm(false);
     setNewUser({
@@ -84,7 +94,39 @@ export function Utilisateurs() {
       posRole: '',
       serviceId: '',
       pin: '',
+      crmProspectsEnabled: false,
+      crmCallCenterEnabled: false,
+      crmAppointmentsEnabled: false,
     });
+  };
+
+  // Les PIN ne sont plus lisibles (ils étaient exposés à tout utilisateur
+  // connecté) : la direction les RÉINITIALISE via l'Edge Function update-user-pin.
+  const resetPin = async (u: User) => {
+    const newPin = window.prompt(`Nouveau code PIN (6 chiffres) pour ${u.name} :`);
+    if (newPin === null) return;
+    if (!/^\d{6}$/.test(newPin.trim())) {
+      alert('Le PIN doit contenir exactement 6 chiffres.');
+      return;
+    }
+    if (!navigator.onLine) {
+      alert('Connexion Internet requise pour réinitialiser un PIN.');
+      return;
+    }
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      if (!session) { alert('Session expirée. Reconnectez-vous.'); return; }
+      const res = await fetch(`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/update-user-pin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${session.access_token}` },
+        body: JSON.stringify({ userId: u.id, newPin: newPin.trim() }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) { alert(`Erreur : ${body?.error || 'réinitialisation refusée.'}`); return; }
+      alert(`PIN de ${u.name} réinitialisé. Communiquez-le-lui de vive voix.`);
+    } catch {
+      alert('Serveur injoignable : le PIN n\u2019a pas été modifié.');
+    }
   };
 
   const startEdit = (u: User) => {
@@ -109,9 +151,9 @@ export function Utilisateurs() {
       posRole: editForm.posRole ? (editForm.posRole as User['posRole']) : null,
       serviceId: editForm.serviceId,
       ...(currentUser?.role === 'SuperAdmin' ? {
-        crmProspectsEnabled: editForm.crmProspectsEnabled,
-        crmCallCenterEnabled: editForm.crmCallCenterEnabled,
-        crmAppointmentsEnabled: editForm.crmAppointmentsEnabled,
+        crmProspectsEnabled: ['Commercial', 'Responsable'].includes(editForm.role) && editForm.crmProspectsEnabled,
+        crmCallCenterEnabled: isCrmUserModuleRole(editForm.role) && editForm.crmCallCenterEnabled,
+        crmAppointmentsEnabled: isCrmUserModuleRole(editForm.role) && editForm.crmAppointmentsEnabled,
       } : {}),
     });
     setEditingUser(null);
@@ -176,7 +218,16 @@ export function Utilisateurs() {
 
             <div>
               <label style={{ display: 'block', marginBottom: '8px', fontSize: '0.9rem', color: 'var(--color-text-muted)' }}>Rôle *</label>
-              <select className="table-input" required value={newUser.role} onChange={e => setNewUser({ ...newUser, role: e.target.value as User['role'] })}>
+              <select className="table-input" required value={newUser.role} onChange={e => {
+                const role = e.target.value as User['role'];
+                setNewUser({
+                  ...newUser,
+                  role,
+                  crmProspectsEnabled: ['Commercial', 'Responsable'].includes(role) && newUser.crmProspectsEnabled,
+                  crmCallCenterEnabled: isCrmUserModuleRole(role) && newUser.crmCallCenterEnabled,
+                  crmAppointmentsEnabled: isCrmUserModuleRole(role) && newUser.crmAppointmentsEnabled,
+                });
+              }}>
                 <option value="Caissier">Caissier</option>
                 <option value="Gerant">Gérant</option>
                 <option value="Encaisseur">Encaisseur</option>
@@ -211,6 +262,44 @@ export function Utilisateurs() {
               </select>
             </div>
 
+            {currentUser?.role === 'SuperAdmin' && (
+              <fieldset style={{ gridColumn: '1 / -1', border: '1px solid var(--color-border)', borderRadius: 8, padding: 16 }}>
+                <legend style={{ padding: '0 8px', fontWeight: 600 }}>Accès aux modules CRM</legend>
+                <p style={{ color: 'var(--color-text-muted)', fontSize: '0.85rem', marginTop: 0 }}>
+                  Call Center et Rendez-vous sont des modules activables indépendamment du rôle.
+                </p>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '16px' }}>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                    <input
+                      type="checkbox"
+                      checked={newUser.crmProspectsEnabled}
+                      disabled={!['Commercial', 'Responsable'].includes(newUser.role)}
+                      onChange={e => setNewUser({ ...newUser, crmProspectsEnabled: e.target.checked })}
+                    />
+                    Prospects
+                  </label>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                    <input
+                      type="checkbox"
+                      checked={newUser.crmCallCenterEnabled}
+                      disabled={!isCrmUserModuleRole(newUser.role)}
+                      onChange={e => setNewUser({ ...newUser, crmCallCenterEnabled: e.target.checked })}
+                    />
+                    Call Center
+                  </label>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+                    <input
+                      type="checkbox"
+                      checked={newUser.crmAppointmentsEnabled}
+                      disabled={!isCrmUserModuleRole(newUser.role)}
+                      onChange={e => setNewUser({ ...newUser, crmAppointmentsEnabled: e.target.checked })}
+                    />
+                    Rendez-vous
+                  </label>
+                </div>
+              </fieldset>
+            )}
+
             <div style={{ gridColumn: '1 / -1', display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '12px' }}>
               <button type="button" className="btn btn-secondary" onClick={() => setShowForm(false)}>Annuler</button>
               <button type="submit" className="btn btn-primary">Enregistrer</button>
@@ -236,8 +325,8 @@ export function Utilisateurs() {
                   ...editForm,
                   role,
                   crmProspectsEnabled: ['Commercial', 'Responsable'].includes(role) && editForm.crmProspectsEnabled,
-                  crmCallCenterEnabled: ['Commercial', 'Responsable'].includes(role) && editForm.crmCallCenterEnabled,
-                  crmAppointmentsEnabled: ['Commercial', 'Responsable'].includes(role) && editForm.crmAppointmentsEnabled,
+                  crmCallCenterEnabled: isCrmUserModuleRole(role) && editForm.crmCallCenterEnabled,
+                  crmAppointmentsEnabled: isCrmUserModuleRole(role) && editForm.crmAppointmentsEnabled,
                 });
               }}>
                 <option value="Caissier">Caissier</option>
@@ -277,7 +366,7 @@ export function Utilisateurs() {
             <fieldset style={{ gridColumn: '1 / -1', border: '1px solid var(--color-border)', borderRadius: 8, padding: 16 }}>
               <legend style={{ padding: '0 8px', fontWeight: 600 }}>Accès aux modules CRM</legend>
               <p style={{ color: 'var(--color-text-muted)', fontSize: '0.85rem', marginTop: 0 }}>
-                Seul le SuperAdmin peut modifier ces activations. Les accès restent limités selon le rôle de l’utilisateur.
+                Seul le SuperAdmin peut modifier ces activations. Call Center et Rendez-vous sont des modules indépendants du rôle.
               </p>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: '16px' }}>
                 <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
@@ -293,7 +382,7 @@ export function Utilisateurs() {
                   <input
                     type="checkbox"
                     checked={editForm.crmCallCenterEnabled}
-                    disabled={currentUser?.role !== 'SuperAdmin' || !['Commercial', 'Responsable'].includes(editForm.role)}
+                    disabled={currentUser?.role !== 'SuperAdmin' || !isCrmUserModuleRole(editForm.role)}
                     onChange={e => setEditForm({ ...editForm, crmCallCenterEnabled: e.target.checked })}
                   />
                   Call Center
@@ -302,7 +391,7 @@ export function Utilisateurs() {
                   <input
                     type="checkbox"
                     checked={editForm.crmAppointmentsEnabled}
-                    disabled={currentUser?.role !== 'SuperAdmin' || !['Commercial', 'Responsable'].includes(editForm.role)}
+                    disabled={currentUser?.role !== 'SuperAdmin' || !isCrmUserModuleRole(editForm.role)}
                     onChange={e => setEditForm({ ...editForm, crmAppointmentsEnabled: e.target.checked })}
                   />
                   Rendez-vous
@@ -362,7 +451,13 @@ export function Utilisateurs() {
                     )}
                   </td>
                   <td data-label="Service">{getServiceName(u.serviceId)}</td>
-                  {currentUser?.role === 'SuperAdmin' && <td data-label="Code PIN">{u.pin || 'N/A'}</td>}
+                  {currentUser?.role === 'SuperAdmin' && (
+                    <td data-label="Code PIN">
+                      <button className="icon-button" title="Réinitialiser le PIN" onClick={() => resetPin(u)} style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', color: 'var(--color-primary)' }}>
+                        <KeyRound size={14} /> Réinitialiser
+                      </button>
+                    </td>
+                  )}
                   <td data-label="Dernière connexion">{u.lastLogin}</td>
                   <td data-label="Actions">
                     <div style={{ display: 'flex', gap: '6px' }}>

@@ -230,6 +230,9 @@ export function Sidebar({ mobileOpen, setMobileOpen }: { mobileOpen?: boolean; s
   const userRole = normalizeRole(currentUser?.role);
   const userPosRole = normalizeRole(currentUser?.posRole);
   const isCommercial = userRole === 'Commercial';
+  const userModuleNavItems = crmNavItems.filter(item =>
+    item.permissionKey && isCrmUserGrantModule(item.permissionKey)
+  );
 
   const isCrmRoute = location.pathname.startsWith('/commercial') ||
                      location.pathname.startsWith('/responsable') || 
@@ -246,9 +249,13 @@ export function Sidebar({ mobileOpen, setMobileOpen }: { mobileOpen?: boolean; s
                      location.pathname.startsWith('/parametres');
 
   // Le mode POS ne s'active que pour les rôles autorisés et jamais pour un commercial pur ou sur route CRM
+  // (sauf les rôles POS principaux qui gardent leur menu POS lorsqu'ils ouvrent un module activable comme Call Center)
   const canAccessPos = isDirection || userRole === 'Caissier' || userRole === 'Gerant' || userRole === 'Encaisseur' || !!userPosRole;
-  const isPos = canAccessPos && !isCommercial && !isCrmRoute && (location.pathname.startsWith('/pos') || posWorkspace.active);
-  const navItems = isPos ? posNavItems : crmNavItems;
+  const isPosPrimaryRole = ['Caissier', 'Gerant', 'Encaisseur'].includes(userRole);
+  const isPos = canAccessPos && !isCommercial && (
+    isPosPrimaryRole || (!isCrmRoute && (location.pathname.startsWith('/pos') || posWorkspace.active))
+  );
+  const navItems = isPos ? [...posNavItems, ...userModuleNavItems] : crmNavItems;
   const effectiveRole = (isPos && userPosRole) ? userPosRole : userRole;
 
   // Filtrer les éléments selon le rôle de l'utilisateur connecté et ses permissions
@@ -279,13 +286,13 @@ export function Sidebar({ mobileOpen, setMobileOpen }: { mobileOpen?: boolean; s
     if (!hasRole) return false;
 
     // Permissions CRM granulaires pour tous les collaborateurs
-    if (!isPos && item.permissionKey) {
+    if (item.permissionKey) {
       if (isCrmUserGrantModule(item.permissionKey)) {
         if (currentUser[item.permissionKey] !== true) return false;
-      } else if (currentUser[item.permissionKey] === false) {
+      } else if (!isPos && currentUser[item.permissionKey] === false) {
         return false;
       }
-      if (item.permissionKey === 'crmTeamReportsEnabled' && !currentUser.crmTeamReportsEnabled && !isDirection) return false;
+      if (!isPos && item.permissionKey === 'crmTeamReportsEnabled' && !currentUser.crmTeamReportsEnabled && !isDirection) return false;
     }
 
     if (isPos && effectiveRole === 'Caissier') {

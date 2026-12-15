@@ -3,7 +3,8 @@ import type { ReactNode } from 'react';
 import { supabase } from '../lib/supabase';
 import { useAuth } from './AuthContext';
 import { db, ensureDbHealth } from '../lib/db';
-import { queueSyncAction, processSyncQueue, reconcileLocalPosDataWithCloud, reconcileAllOfflineDataWithCloud, resolveProductUuid, isRetiredServicePayload, getProductRemap, setProductRemap, applyProductRemapToAction } from '../lib/sync';
+import { queueSyncAction, processSyncQueue, reconcileLocalPosDataWithCloud, reconcileAllOfflineDataWithCloud, resolveProductUuid, isRetiredServicePayload, getProductRemap, setProductRemap, applyProductRemapToAction, mutateSyncQueue, localTimeZone, fetchPosPurges, isCoveredByPurge } from '../lib/sync';
+import { resolveTransactionMagasinId, resolveSessionMagasinId, resolveReturnMagasinId } from '../features/pos/utils/posMagasinFilter';
 import { v4 as uuidv4 } from 'uuid';
 import toast from 'react-hot-toast';
 import { isProductComplete } from '../features/products/services/ProductService';
@@ -12,6 +13,7 @@ import { productService } from '../features/products/services/ProductService';
 import { toLocalDayKey } from '../lib/dates';
 import { platform } from '../platform';
 import { PosMagasinService } from '../features/pos/services/PosMagasinService';
+import { isCrmUserModuleRole } from '../config/crmModuleAccess';
 
 const isUuid = (value?: string) => !!value && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
 
@@ -80,6 +82,38 @@ const mergeKeepChildren = <T extends { id: string }>(
   return { merged, healedIds };
 };
 
+// Entités POS ayant une action encore en file : l'état serveur est plus ancien
+// que l'état local (ex : clôture de caisse non encore envoyée). Le pull ne doit
+// pas les écraser (avant : la session clôturée redevenait « Ouverte »).
+const getPendingPosEntityIds = async (types: string[]): Promise<Set<string>> => {
+  const out = new Set<string>();
+  try {
+    const queue = (await db.syncQueue.getItem<any[]>('queue').catch(() => null)) || [];
+    for (const a of queue) {
+      if (a?.type && types.includes(a.type) && a?.payload?.id) out.add(String(a.payload.id));
+    }
+  } catch { /* best-effort */ }
+  return out;
+};
+const keepPendingLocal = <T extends { id: string }>(merged: T[], local: T[] | null | undefined, pending: Set<string>): T[] => {
+  if (pending.size === 0 || !local || local.length === 0) return merged;
+  const localById = new Map(local.map(item => [item.id, item]));
+  return merged.map(item => (pending.has(item.id) && localById.has(item.id) ? localById.get(item.id)! : item));
+};
+// Pierres tombales : retire du cache les éléments absents du serveur ET couverts
+// par une purge (faite depuis n'importe quel poste). Les éléments locaux non
+// encore synchronisés (créés après la purge) ne sont jamais concernés.
+const dropPurgedLocal = <T extends { id: string }>(
+  items: T[],
+  serverIds: Set<string>,
+  purges: Awaited<ReturnType<typeof fetchPosPurges>>,
+  dateOf: (item: T) => string | undefined,
+  magasinOf: (item: T) => string | undefined
+): T[] => {
+  if (purges.length === 0) return items;
+  return items.filter(item => serverIds.has(item.id) || !isCoveredByPurge(dateOf(item), magasinOf(item), purges));
+};
+
 // Toasts d'erreurs sync déjà affichés (clé entité -> timestamp) : anti-boucle.
 // Fenêtre glissante pour plafonner les rafales (commune à tous les montages).
 const toastedSyncErrorKeys = new Map<string, number>();
@@ -87,21 +121,10 @@ const toastSyncWindow: number[] = [];
 const TOAST_SYNC_COOLDOWN_MS = 10 * 60 * 1000;
 const TOAST_SYNC_MAX_PER_MIN = 3;
 
-// Tables sans colonne created_at en prod : le .order() systématique de
-// safeFetchAll échoue en 400 et double les requêtes à chaque refresh.
-// Liste pré-renseignée (constaté en prod) + détection dynamique au cas par cas.
-// Rater le tri n'est jamais bloquant : l'ordre ne sert qu'à stabiliser la pagination.
-const tablesWithoutCreatedAt = new Set<string>([
-  'profiles',
-  'prestations',
-  'categories',
-  'classements',
-  'prospect_activities',
-  'prospect_follow_ups',
-  'pos_cash_sessions',
-  'pos_payments',
-  'pos_stock_movements',
-]);
+// Tables sans tri stable possible (pas de colonne id) : détection dynamique.
+// La pagination trie par id (présent sur toutes les tables synchronisées) :
+// sans ordre, PostgreSQL ne garantit pas l'ordre entre deux pages.
+const tablesWithoutCreatedAt = new Set<string>();
 
 // Remet en file les objets dont les enfants ont été protégés, pour que le
 // serveur soit réparé (chemins résilients). Best-effort, jamais bloquant.
@@ -154,7 +177,8 @@ export interface User {
   role: 'Directeur' | 'Directeur adjoint' | 'Responsable' | 'Commercial' | 'Caissier' | 'Gerant' | 'Encaisseur' | 'SuperAdmin';
   posRole?: 'Directeur' | 'Gerant' | 'Caissier' | null;
   serviceId?: string;
-  pin: string;
+  /** Saisie uniquement à la création (envoyé à create-user) — jamais stocké ni synchronisé. */
+  pin?: string;
   lastLogin?: string;
   active?: boolean;
   photo?: string;
@@ -341,6 +365,17 @@ export interface Prospect { id: string; prospectNumber: string; commercialId: st
 export interface ProspectActivity { id: string; prospectId: string; type: 'Appel' | 'Email' | 'Visite' | 'Réunion' | 'Démonstration' | 'Compte rendu' | 'Autre'; description?: string; date: string; createdBy?: string; outcome?: string; durationSeconds?: number; }
 export interface ProspectFollowUp { id: string; prospectId: string; date: string; time?: string; priority: 'Basse' | 'Moyenne' | 'Haute' | 'Urgente'; observation?: string; status: 'En attente' | 'Terminée' | 'Annulée'; type?: 'Appel' | 'Relance'; assignedTo?: string; }
 export interface ProspectAppointment { id: string; prospectId: string; scheduledAt: string; durationMinutes: number; assignedTo: string; createdBy: string; status: 'Planifié' | 'Effectué' | 'Annulé' | 'Non honoré'; resultNotes?: string; createdAt: string; updatedAt: string; }
+
+function canUserAccessProspect(user: User | null | undefined, prospect: Prospect): boolean {
+  if (!user) return false;
+  if (user.role === 'Responsable' && user.crmProspectsEnabled === true) return true;
+  if (user.role === 'Commercial' && user.crmProspectsEnabled === true && (
+    prospect.commercialId === user.id || prospect.responsibleId === user.id
+  )) return true;
+  return isCrmUserModuleRole(user.role)
+    && (user.crmCallCenterEnabled === true || user.crmAppointmentsEnabled === true)
+    && prospect.callCenterAssigneeId === user.id;
+}
 export interface AppSettings { companyName: string; companyLogo: string; companyAddress: string; companySiret: string; companyTva: string; defaultTerms: string; headerLogoBase64?: string; companyStampBase64?: string; defaultValidity?: number; siteUrl?: string; commissionRate?: number; companyCapital?: string; companyPhone?: string; companyEmail?: string; bankIban?: string; }
 
 export interface ActivityReport { id: string; authorId: string; role: User['role']; type: 'Activité' | 'Prospection'; date: string; realisations: string; difficultes: string; remarques: string; createdAt?: string; updatedAt?: string; }
@@ -604,7 +639,7 @@ interface AppState {
   updatePosTransaction: (id: string, data: Partial<PosTransaction>) => Promise<void>;
   voidPosTransaction: (id: string) => Promise<boolean>;
   clearPosSalesHistory: () => Promise<void>;
-  deletePosMovementsByDateRange: (startDate: string, endDate: string) => Promise<void>;
+  deletePosMovementsByDateRange: (startDate: string, endDate: string, magasinScope?: string) => Promise<void>;
   addPosDiscount: (discount: PosDiscount) => Promise<void>;
   updatePosDiscount: (id: string, data: Partial<PosDiscount>) => Promise<void>;
   deletePosDiscount: (id: string) => Promise<void>;
@@ -726,12 +761,37 @@ const AppContext = createContext<AppState | undefined>(undefined);
 
 export function AppProvider({ children }: { children: ReactNode }) {
   const { currentUser, updateCurrentUser } = useAuth();
-  const canAccessProspects = ['Commercial', 'Responsable'].includes(currentUser?.role || '')
-    && (
-      currentUser?.crmProspectsEnabled === true
-      || currentUser?.crmCallCenterEnabled === true
-      || currentUser?.crmAppointmentsEnabled === true
-    );
+  const canAccessProspects = (
+    ['Commercial', 'Responsable'].includes(currentUser?.role || '')
+      && currentUser?.crmProspectsEnabled === true
+  ) || (
+    isCrmUserModuleRole(currentUser?.role || '')
+      && (currentUser?.crmCallCenterEnabled === true || currentUser?.crmAppointmentsEnabled === true)
+  );
+  // Accès POS (mêmes règles que les policies serveur pos_user_can_operate) :
+  // seuls ces profils réconcilient les ventes — un profil CRM ne repousse plus
+  // un cache POS que le serveur lui refuse (erreurs RLS en boucle).
+  const canAccessPosRef = useRef(false);
+  canAccessPosRef.current = !!currentUser && (
+    ['SuperAdmin', 'Directeur', 'Directeur adjoint', 'Gerant', 'Caissier', 'Encaisseur'].includes(currentUser.role)
+    || !!(currentUser as any).posRole
+  );
+  // Réconciliation complète (lecture de 6 tables) : au plus toutes les 5 min en
+  // automatique (avant : à chaque focus de fenêtre + toutes les 60 s).
+  const lastAutoReconcileRef = useRef(0);
+  const autoReconcile = useCallback(async () => {
+    if (!navigator.onLine) return;
+    if (!canAccessPosRef.current) {
+      await processSyncQueue();
+      return;
+    }
+    if (Date.now() - lastAutoReconcileRef.current < 5 * 60 * 1000) {
+      await processSyncQueue();
+      return;
+    }
+    lastAutoReconcileRef.current = Date.now();
+    await reconcileAllOfflineDataWithCloud().catch(() => {});
+  }, []);
   const [users, setUsers] = useState<User[]>([]);
   const [clients, setClients] = useState<Client[]>([]);
   // Module Affaires retiré : ni état, ni cache, ni fetch, ni CRUD.
@@ -889,15 +949,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
         safeGet<InvoicePayment[]>(db.invoicePayments),
       ]);
 
-      const cachedAccessibleProspects = (cachedProspects || []).filter(prospect => {
-        if (currentUser?.role === 'Responsable') return true;
-        if (currentUser?.role === 'Commercial') {
-          return prospect.commercialId === currentUser.id
-            || prospect.responsibleId === currentUser.id
-            || (currentUser.crmCallCenterEnabled === true && prospect.callCenterAssigneeId === currentUser.id);
-        }
-        return false;
-      });
+      const cachedAccessibleProspects = canAccessProspects
+        ? (cachedProspects || []).filter(prospect => canUserAccessProspect(currentUser, prospect))
+        : [];
       let accessibleProspectIds = new Set(cachedAccessibleProspects.map(prospect => prospect.id));
       if (cachedUsers) setUsers(dedupeUsers(cachedUsers));
       if (cachedClients) setClients(cachedClients);
@@ -989,9 +1043,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       // 2. Nettoyage proactif immédiat des reliquats de services retirés dans la file et les erreurs
       try {
         const currentQueue = (await db.syncQueue.getItem<any[]>('queue')) || [];
-        const cleanQueue = currentQueue.filter(a => !isRetiredServicePayload(a.type, a.payload));
-        if (cleanQueue.length !== currentQueue.length) {
-          await db.syncQueue.setItem('queue', cleanQueue);
+        if (currentQueue.some(a => isRetiredServicePayload(a.type, a.payload))) {
+          // Écriture sérialisée (une vente enfilée en parallèle n'est pas écrasée).
+          await mutateSyncQueue(q => q.filter(a => !isRetiredServicePayload(a.type, a.payload)));
         }
         const currentErrors = (await db.syncErrors.getItem<any[]>('errors')) || [];
         const cleanErrors = currentErrors.filter(e => !isRetiredServicePayload(e.action?.type, e.action?.payload));
@@ -1061,13 +1115,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
             let from = 0;
             for (let guard = 0; guard < 50; guard++) {
               let q: any = supabase.from(table).select(select).range(from, from + PAGE - 1);
-              if (from === 0 && !tablesWithoutCreatedAt.has(table)) q = q.order('created_at', { ascending: true });
+              // Tri stable sur TOUTES les pages (avant : 1re page seulement →
+              // lignes sautées/dupliquées au-delà de 1000, ventes manquantes).
+              if (!tablesWithoutCreatedAt.has(table)) q = q.order('id', { ascending: true });
               const res = await withTimeout<any>(q, 15000);
               if (res && res.error) {
                 fetchFailures[table] = (fetchFailures[table] || 0) + 1;
                 console.warn(`[Refresh] table ${table} en échec (${fetchFailures[table]}x) :`, res.error.message || res.error);
                 if (from === 0) {
-                  if (/created_at/i.test(res.error.message || '')) tablesWithoutCreatedAt.add(table);
+                  if (/\bid\b|column/i.test(res.error.message || '')) tablesWithoutCreatedAt.add(table);
                   const r2 = await withTimeout<any>(supabase.from(table).select(select).range(0, PAGE - 1), 15000);
                   if (r2 && !r2.error && Array.isArray(r2.data)) return r2.data;
                 }
@@ -1187,7 +1243,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
               email: p.email,
               role: p.role as User['role'],
               serviceId: p.service_id,
-              pin: p.pin,
               lastLogin: p.last_login,
               active: p.active !== false,
               photo: p.photo || undefined,
@@ -1493,7 +1548,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
           setInstallments(merged); await db.installments.setItem('data', merged);
         }
         if (prospectsData && prospectsData.length > 0) {
-          const parsedProspects = prospectsData.map((p: any) => ({
+          const parsedProspects: Prospect[] = prospectsData.map((p: any) => ({
             id: p.id, prospectNumber: p.prospect_number, commercialId: p.commercial_id, serviceId: p.service_id, categoryId: p.category_id,
             type: p.type, name: p.name, company: p.company, phone: p.phone, email: p.email, address: p.address, city: p.city,
             source: p.source, interestLevel: p.interest_level, budget: p.budget, need: p.need, comments: p.comments,
@@ -1502,33 +1557,27 @@ export function AppProvider({ children }: { children: ReactNode }) {
             convertedClientId: p.converted_client_id || undefined,
             createdAt: p.created_at, updatedAt: p.updated_at
           }));
-          const merged = mergeData(cachedProspects, parsedProspects).filter(prospect => {
-            if (currentUser?.role === 'Responsable') return true;
-            if (currentUser?.role === 'Commercial') {
-              return prospect.commercialId === currentUser.id
-                || prospect.responsibleId === currentUser.id
-                || (currentUser.crmCallCenterEnabled === true && prospect.callCenterAssigneeId === currentUser.id);
-            }
-            return false;
-          });
+          const merged: Prospect[] = canAccessProspects
+            ? mergeData<Prospect>(cachedProspects, parsedProspects).filter(prospect => canUserAccessProspect(currentUser, prospect))
+            : [];
           accessibleProspectIds = new Set(merged.map(prospect => prospect.id));
           setProspects(merged); await db.prospects.setItem('data', merged);
         }
         if (prospectActivitiesData && prospectActivitiesData.length > 0) {
-          const parsedActivities = prospectActivitiesData.map((a: any) => ({
+          const parsedActivities: ProspectActivity[] = prospectActivitiesData.map((a: any) => ({
             id: a.id, prospectId: a.prospect_id, type: a.type, description: a.description, date: a.date,
             createdBy: a.created_by, outcome: a.outcome || undefined, durationSeconds: a.duration_seconds ?? undefined
           }));
-          const merged = mergeData(cachedProspectActivities, parsedActivities)
+          const merged = mergeData<ProspectActivity>(cachedProspectActivities, parsedActivities)
             .filter(activity => accessibleProspectIds.has(activity.prospectId));
           setProspectActivities(merged); await db.prospectActivities.setItem('data', merged);
         }
         if (prospectFollowUpsData && prospectFollowUpsData.length > 0) {
-          const parsedFollowUps = prospectFollowUpsData.map((f: any) => ({
+          const parsedFollowUps: ProspectFollowUp[] = prospectFollowUpsData.map((f: any) => ({
             id: f.id, prospectId: f.prospect_id, date: f.date, time: f.time, priority: f.priority,
             observation: f.observation, status: f.status, type: f.type || 'Relance', assignedTo: f.assigned_to || undefined
           }));
-          const merged = mergeData(cachedProspectFollowUps, parsedFollowUps)
+          const merged = mergeData<ProspectFollowUp>(cachedProspectFollowUps, parsedFollowUps)
             .filter(followUp => accessibleProspectIds.has(followUp.prospectId));
           setProspectFollowUps(merged); await db.prospectFollowUps.setItem('data', merged);
         }
@@ -1715,7 +1764,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
         if (posStockMovementsData && posStockMovementsData.length > 0) {
           const parsed = posStockMovementsData.map((m: any) => ({
             id: m.id, productId: m.product_id, type: m.type, quantity: m.quantity,
-            reference: m.reference, date: m.date, createdBy: m.created_by, notes: m.notes
+            reference: m.reference, date: m.date, createdBy: m.created_by, notes: m.notes,
+            ...(m.magasin_id ? { magasinId: m.magasin_id } : {})
           }));
           const merged = mergeData(cachedPosStockMovements, parsed);
           setPosStockMovements(merged); await db.posStockMovements.setItem('data', merged);
@@ -1732,19 +1782,37 @@ export function AppProvider({ children }: { children: ReactNode }) {
           setPosInventories(merged); await db.posInventories.setItem('data', merged);
           await healQueueMissingChildren(new Map((cachedPosInventories || []).map(i => [i.id, i])), keptInv.healedIds, 'INSERT_POS_INVENTORY');
         }
-        if (posCashSessionsData && posCashSessionsData.length > 0) {
+        // Données POS transactionnelles : purges et actions en attente lues une fois.
+        const hasPosSalesData = Array.isArray(posCashSessionsData) || Array.isArray(posTransactionsData) || Array.isArray(posReturnsData);
+        const posPurges = hasPosSalesData ? await fetchPosPurges().catch(() => []) : [];
+        const pendingPosIds = hasPosSalesData
+          ? await getPendingPosEntityIds(['INSERT_POS_CASH_SESSION', 'UPDATE_POS_CASH_SESSION', 'INSERT_POS_TRANSACTION', 'UPDATE_POS_TRANSACTION', 'INSERT_POS_RETURN', 'UPDATE_POS_RETURN'])
+          : new Set<string>();
+        if (Array.isArray(posCashSessionsData)) {
           const parsed = posCashSessionsData.map((s: any) => ({
             id: s.id, cashierId: s.cashier_id, openedAt: s.opened_at, closedAt: s.closed_at,
             initialFund: s.initial_fund, finalAmount: s.final_amount, expectedAmount: s.expected_amount,
-            difference: s.difference, status: s.status
+            difference: s.difference, status: s.status,
+            // Clé posée seulement si connue : un NULL serveur n'efface pas le magasin local.
+            ...(s.magasin_id ? { magasinId: s.magasin_id } : {})
           }));
           const latestLocalSessions = (await safeGet<PosCashSession[]>(db.posCashSessions)) || cachedPosCashSessions;
-          const merged = mergeData(latestLocalSessions, parsed);
+          // Une session clôturée localement ne redevient jamais « Ouverte » par le pull.
+          const localSessById = new Map((latestLocalSessions || []).map(x => [x.id, x]));
+          const parsedSafe = parsed.map((x: any) => {
+            const loc = localSessById.get(x.id);
+            return loc && loc.status === 'Fermée' && x.status !== 'Fermée' ? { ...x, ...loc } : x;
+          });
+          const merged = dropPurgedLocal(
+            keepPendingLocal(mergeData(latestLocalSessions, parsedSafe), latestLocalSessions, pendingPosIds),
+            new Set(parsed.map((x: any) => x.id)), posPurges, x => x.openedAt, x => x.magasinId
+          );
           setPosCashSessions(merged); await safeSet(db.posCashSessions, merged);
         }
-        if (posTransactionsData && posTransactionsData.length > 0) {
+        if (Array.isArray(posTransactionsData)) {
           const parsed = posTransactionsData.map((t: any) => ({
             id: t.id, transactionNumber: t.transaction_number, cashierId: t.cashier_id,
+            ...(t.magasin_id ? { magasinId: t.magasin_id } : {}),
             sessionId: t.session_id, date: t.date, subtotal: t.subtotal, vat: t.vat ?? 0,
             discountAmount: t.discount_amount, total: t.total, status: t.status,
             lines: (t.pos_transaction_lines || []).map((l: any) => ({
@@ -1757,7 +1825,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
             }))
           }));
           const latestLocalTxs = (await safeGet<PosTransaction[]>(db.posTransactions)) || cachedPosTransactions;
-          const baseMerged = mergeData(latestLocalTxs, parsed);
+          const baseMerged = dropPurgedLocal(
+            keepPendingLocal(mergeData(latestLocalTxs, parsed), latestLocalTxs, pendingPosIds),
+            new Set(parsed.map((x: any) => x.id)), posPurges, x => x.date, x => x.magasinId
+          );
           // Garde B7 : une vente valide a toujours ≥1 ligne et ≥1 paiement (panier vide bloqué
           // dans PosTerminal). Si le serveur renvoie une vente sans lignes (échec partiel de
           // synchro), ne jamais écraser le local : garder lignes/paiements locaux et remettre
@@ -1784,7 +1855,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
         if (posPaymentsData && posPaymentsData.length > 0) {
           const parsed = posPaymentsData.map((p: any) => ({ id: p.id, transactionId: p.transaction_id, method: p.method, amount: p.amount, reference: p.reference }));
           const latestLocalPayments = (await safeGet<PosPayment[]>(db.posPayments)) || cachedPosPayments;
-          const merged = mergeData(latestLocalPayments, parsed);
+          // Paiements orphelins d'une vente purgée : retirés avec elle.
+          const knownTxIds = new Set(((await safeGet<PosTransaction[]>(db.posTransactions)) || []).map(t => t.id));
+          const serverPayIds = new Set(parsed.map((x: any) => x.id));
+          const merged = mergeData(latestLocalPayments, parsed).filter(pm => serverPayIds.has(pm.id) || !pm.transactionId || knownTxIds.has(pm.transactionId));
           setPosPayments(merged); await safeSet(db.posPayments, merged);
         }
         if (posDiscountsData && posDiscountsData.length > 0) {
@@ -1798,10 +1872,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
           setPosSettingsState(parsed); await db.posSettings.setItem('data', parsed);
         }
         
-        if (posReturnsData && posReturnsData.length > 0) {
+        if (Array.isArray(posReturnsData)) {
           const parsed: PosReturn[] = posReturnsData.map((r: any) => ({
             id: r.id,
             returnNumber: r.return_number,
+            ...(r.magasin_id ? { magasinId: r.magasin_id } : {}),
             transactionId: r.transaction_id || undefined,
             sessionId: r.session_id || undefined,
             date: r.date,
@@ -1835,7 +1910,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
           }));
           const latestLocalReturns = (await safeGet<PosReturn[]>(db.posReturns)) || cachedPosReturns;
           const keptRet = mergeKeepChildren(latestLocalReturns, parsed, ['lines', 'exchangeLines']);
-          const merged = keptRet.merged;
+          const merged = dropPurgedLocal(
+            keepPendingLocal(keptRet.merged, latestLocalReturns, pendingPosIds),
+            new Set(parsed.map(x => x.id)), posPurges, x => x.date, x => x.magasinId
+          );
           setPosReturns(merged); await safeSet(db.posReturns, merged);
           await healQueueMissingChildren(new Map((latestLocalReturns || []).map(r => [r.id, r])), keptRet.healedIds, 'INSERT_POS_RETURN');
         }
@@ -2210,6 +2288,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       notifications: ['notifications'],
       pos_returns: ['pos_returns'],
       pos_return_lines: ['pos_returns'],
+      // Purge faite sur un autre poste : recharger les ventes pour appliquer la pierre tombale.
+      pos_purges: ['pos_transactions', 'pos_cash_sessions', 'pos_returns', 'pos_payments'],
       clients_fournisseurs: ['clients_fournisseurs'],
       agents_commerciaux: ['agents_commerciaux'],
       prestations_commandes: ['prestations_commandes'],
@@ -2252,16 +2332,23 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }, 1200);
     };
 
-    const channel = supabase.channel('pos-realtime-sync')
+    const channel: any = supabase.channel('pos-realtime-sync')
       .on('postgres_changes', { event: '*', schema: 'public', table: 'pos_transactions' }, debouncedRefresh)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'pos_cash_sessions' }, debouncedRefresh)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'pos_payments' }, debouncedRefresh)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'pos_returns' }, debouncedRefresh)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'pos_products' }, debouncedRefresh)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'pos_stock_entries' }, debouncedRefresh)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'pos_stock_movements' }, debouncedRefresh)
-      .on('postgres_changes', { event: '*', schema: 'public' }, debouncedRefresh)
-      .subscribe();
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'pos_stock_movements' }, debouncedRefresh);
+    // Plus d'abonnement joker sur tout le schéma public (chaque écriture, toutes
+    // tables confondues, rechargeait l'historique POS complet sur tous les postes) :
+    // uniquement les tables effectivement rafraîchies.
+    const explicitlySubscribed = new Set(['pos_transactions', 'pos_cash_sessions', 'pos_payments', 'pos_returns', 'pos_products', 'pos_stock_entries', 'pos_stock_movements']);
+    for (const table of Object.keys(realtimeRefreshTargets)) {
+      if (explicitlySubscribed.has(table)) continue;
+      channel.on('postgres_changes', { event: '*', schema: 'public', table }, debouncedRefresh);
+    }
+    channel.subscribe();
 
     // Heartbeat complet de secours ; les changements usuels sont synchronisés par Realtime.
     const heartbeatInterval = setInterval(() => {
@@ -2286,14 +2373,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
         console.log(`[AutoSync] ${queue.length} action(s) en attente. Tentative de synchronisation...`);
         await processSyncQueue();
       }
-      // Rapprochement automatique silencieux si des erreurs ou des données non envoyées subsistent
+      // Rapprochement automatique silencieux si des erreurs subsistent (throttlé).
       const errors = await db.syncErrors.getItem<any[]>('errors');
       if (errors && errors.length > 0) {
-        await reconcileAllOfflineDataWithCloud().catch(() => {});
+        await autoReconcile();
       }
     }, 60 * 1000); // vérification toutes les 60s
     return () => clearInterval(interval);
-  }, []);
+  }, [autoReconcile]);
 
   // Écouteurs de réveil automatique : reconnexion réseau, focus de fenêtre et visibilité d'onglet
   useEffect(() => {
@@ -2302,7 +2389,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const handleWakeup = async () => {
       if (navigator.onLine) {
         await processSyncQueue();
-        await reconcileAllOfflineDataWithCloud().catch(() => {});
+        await autoReconcile();
         refreshData(true);
       }
     };
@@ -2322,7 +2409,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       window.removeEventListener('focus', handleWakeup);
       document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, [currentUser, refreshData]);
+  }, [currentUser, refreshData, autoReconcile]);
 
   // Écoute les erreurs critiques de synchronisation et les affiche comme toast.
   // Anti-boucle : une même entité en échec ne déclenche qu'un toast toutes les 10 min,
@@ -2393,6 +2480,19 @@ export function AppProvider({ children }: { children: ReactNode }) {
     };
     window.addEventListener('sync-critical-error', handleSyncCriticalError);
     return () => window.removeEventListener('sync-critical-error', handleSyncCriticalError);
+  }, []);
+
+  // Session Supabase expirée (plus de reconnexion silencieuse par PIN) : les
+  // opérations restent en file, l'utilisateur est invité à se reconnecter.
+  useEffect(() => {
+    let lastShown = 0;
+    const handleAuthRequired = () => {
+      if (Date.now() - lastShown < 10 * 60 * 1000) return;
+      lastShown = Date.now();
+      toast.error('Session expirée : reconnectez-vous pour envoyer les opérations en attente (elles sont conservées).', { id: 'sync-auth-required', duration: 8000 });
+    };
+    window.addEventListener('sync-auth-required', handleAuthRequired);
+    return () => window.removeEventListener('sync-auth-required', handleAuthRequired);
   }, []);
 
   // MUTATIONS (Offline First)
@@ -3645,7 +3745,16 @@ export function AppProvider({ children }: { children: ReactNode }) {
       return next;
     });
     const mergedProd = oldProduct ? { ...oldProduct, ...data, id } : { id, ...data };
-    await queueSyncAction('UPDATE_POS_PRODUCT', mergedProd);
+    // Le stock ne part jamais en absolu : une modification manuelle devient un
+    // delta idempotent (les ventes faites entre-temps sur d'autres postes sont préservées).
+    const { quantity: _qty, ...productWithoutQty } = mergedProd as any;
+    await queueSyncAction('UPDATE_POS_PRODUCT', productWithoutQty);
+    if (oldProduct && data.quantity !== undefined && data.quantity !== oldProduct.quantity && oldProduct.family !== 'Service') {
+      await queueSyncAction('ADJUST_POS_STOCK', {
+        id: uuidv4(), productId: id, delta: data.quantity - oldProduct.quantity,
+        magasinId: PosMagasinService.getActiveMagasinId()
+      });
+    }
   };
   // Fusion de doublons catalogue : tout l'historique du perdant (lignes de vente,
   // entrées, inventaires, retours, mouvements, complétions) est repointé vers le
@@ -3800,19 +3909,20 @@ export function AppProvider({ children }: { children: ReactNode }) {
     let rewrittenActions = 0;
     let droppedActions = 0;
     try {
-      const queue = (await db.syncQueue.getItem<any[]>('queue').catch(() => null)) || [];
-      const nextQueue: any[] = [];
-      for (const a of queue) {
-        if (!a?.type) continue;
-        const r = applyProductRemapToAction(a.type, a.payload);
-        if (r.drop) {
-          droppedActions++;
-          continue;
+      await mutateSyncQueue(queue => {
+        const nextQueue: any[] = [];
+        for (const a of queue) {
+          if (!a?.type) continue;
+          const r = applyProductRemapToAction(a.type, a.payload);
+          if (r.drop) {
+            droppedActions++;
+            continue;
+          }
+          if (r.payload !== a.payload) rewrittenActions++;
+          nextQueue.push({ ...a, payload: r.payload });
         }
-        if (r.payload !== a.payload) rewrittenActions++;
-        nextQueue.push({ ...a, payload: r.payload });
-      }
-      await db.syncQueue.setItem('queue', nextQueue);
+        return nextQueue;
+      });
     } catch { /* file conservée telle quelle en cas d'échec */ }
 
     await refreshData();
@@ -3928,10 +4038,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
       void db.posStockEntries.setItem('data', next);
       return next;
     });
-    await queueSyncAction('INSERT_POS_STOCK_ENTRY', newEntry);
+    await queueSyncAction('INSERT_POS_STOCK_ENTRY', { ...newEntry, magasinId: PosMagasinService.getActiveMagasinId() });
 
+    // Stock serveur : ajusté par INSERT_POS_STOCK_ENTRY (journal idempotent).
     if (newEntry.status === 'Validé') {
-      await adjustProductStock(newEntry.lines.map(l => ({ productId: l.productId, quantity: l.quantity })), true, { type: 'Approvisionnement', reference: newEntry.reference, createdBy: newEntry.createdBy });
+      await adjustProductStock(newEntry.lines.map(l => ({ productId: l.productId, quantity: l.quantity })), false, { type: 'Approvisionnement', reference: newEntry.reference, createdBy: newEntry.createdBy });
     }
   };
 
@@ -3942,14 +4053,20 @@ export function AppProvider({ children }: { children: ReactNode }) {
       void db.posStockEntries.setItem('data', next);
       return next;
     });
-    await queueSyncAction('UPDATE_POS_STOCK_ENTRY', { id, ...data });
+    // stockOpId : identifiant unique de la transition (stock serveur appliqué une
+    // seule fois par UPDATE_POS_STOCK_ENTRY, même rejoué).
+    const statusChanged = !!oldEntry && data.status !== undefined && data.status !== oldEntry.status;
+    await queueSyncAction('UPDATE_POS_STOCK_ENTRY', {
+      id, ...data,
+      ...(statusChanged ? { stockOpId: uuidv4(), lines: data.lines || oldEntry!.lines, magasinId: PosMagasinService.getActiveMagasinId() } : {})
+    });
 
     if (oldEntry && oldEntry.status !== 'Validé' && data.status === 'Validé') {
       const entryLines = data.lines || oldEntry.lines;
-      await adjustProductStock(entryLines.map(l => ({ productId: l.productId, quantity: l.quantity })), true, { type: 'Approvisionnement', reference: oldEntry.reference, createdBy: currentUser?.name });
+      await adjustProductStock(entryLines.map(l => ({ productId: l.productId, quantity: l.quantity })), false, { type: 'Approvisionnement', reference: oldEntry.reference, createdBy: currentUser?.name });
     } else if (oldEntry && oldEntry.status === 'Validé' && data.status === 'Annulé') {
       const entryLines = data.lines || oldEntry.lines;
-      await adjustProductStock(entryLines.map(l => ({ productId: l.productId, quantity: -l.quantity })), true, { type: 'Approvisionnement', reference: oldEntry.reference, createdBy: currentUser?.name, notes: 'Annulation' });
+      await adjustProductStock(entryLines.map(l => ({ productId: l.productId, quantity: -l.quantity })), false, { type: 'Approvisionnement', reference: oldEntry.reference, createdBy: currentUser?.name, notes: 'Annulation' });
     }
   };
   const deletePosStockEntry = async (id: string) => {
@@ -3973,10 +4090,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
       void db.posInventories.setItem('data', next);
       return next;
     });
-    await queueSyncAction('INSERT_POS_INVENTORY', newInv);
+    await queueSyncAction('INSERT_POS_INVENTORY', { ...newInv, magasinId: PosMagasinService.getActiveMagasinId() });
 
+    // Stock serveur : ajusté par INSERT_POS_INVENTORY (journal idempotent).
     if (newInv.status === 'Terminé') {
-      await adjustProductStock(newInv.lines.map(l => ({ productId: l.productId, quantity: l.difference })), true, { type: 'Inventaire', reference: newInv.reference, createdBy: newInv.createdBy });
+      await adjustProductStock(newInv.lines.map(l => ({ productId: l.productId, quantity: l.difference })), false, { type: 'Inventaire', reference: newInv.reference, createdBy: newInv.createdBy });
     }
   };
 
@@ -4022,6 +4140,42 @@ export function AppProvider({ children }: { children: ReactNode }) {
         alert('Une session de caisse est déjà ouverte pour ce caissier aujourd\u2019hui. Fermez-la avant d\u2019en ouvrir une nouvelle.');
         return;
       }
+      // Vérification serveur (autre poste / autre navigateur) : si une session est déjà
+      // ouverte en ligne pour ce caissier aujourd'hui, on la reprend au lieu d'en créer une 2e.
+      // Hors ligne ou en cas d'échec réseau, on ne bloque pas l'ouverture (offline-first).
+      if (session.cashierId && typeof navigator !== 'undefined' && navigator.onLine) {
+        try {
+          const since = new Date(new Date(session.openedAt).getTime() - 36 * 3600 * 1000).toISOString();
+          const query = supabase
+            .from('pos_cash_sessions')
+            .select('id, cashier_id, opened_at, closed_at, initial_fund, final_amount, expected_amount, difference, status, magasin_id')
+            .eq('cashier_id', session.cashierId)
+            .eq('status', 'Ouverte')
+            .gte('opened_at', since)
+            .order('opened_at', { ascending: false });
+          const timeout = new Promise<null>(resolve => setTimeout(() => resolve(null), 5000));
+          const res: any = await Promise.race([query, timeout]);
+          const remote = res && !res.error && Array.isArray(res.data)
+            ? res.data.find((s: any) => toLocalDayKey(s.opened_at) === day)
+            : null;
+          if (remote) {
+            const adopted = {
+              id: remote.id, cashierId: remote.cashier_id, openedAt: remote.opened_at, closedAt: remote.closed_at,
+              initialFund: remote.initial_fund, finalAmount: remote.final_amount, expectedAmount: remote.expected_amount,
+              difference: remote.difference, status: remote.status,
+              magasinId: remote.magasin_id || PosMagasinService.getActiveMagasinId(),
+            } as PosCashSession;
+            const latest = (await safeGet<PosCashSession[]>(db.posCashSessions)) || posCashSessions;
+            const nextSessions = [...latest.filter(s => s.id !== adopted.id), adopted];
+            setPosCashSessions(nextSessions);
+            await safeSet(db.posCashSessions, nextSessions);
+            alert('Une session de caisse est déjà ouverte pour ce caissier aujourd’hui (sur un autre poste). Elle a été reprise sur ce poste.');
+            return;
+          }
+        } catch (e) {
+          console.warn('[POS] Vérification serveur de session ouverte impossible :', e);
+        }
+      }
     }
     const newSession = { ...session, id: session.id || uuidv4(), magasinId: session.magasinId || PosMagasinService.getActiveMagasinId() };
     const nextSessions = [...posCashSessions, newSession];
@@ -4060,7 +4214,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       void db.posStockMovements.setItem('data', next);
       return next;
     });
-    await queueSyncAction('INSERT_POS_STOCK_MOVEMENT', newMovement);
+    await queueSyncAction('INSERT_POS_STOCK_MOVEMENT', { ...newMovement, magasinId: PosMagasinService.getActiveMagasinId() });
   };
 
   // Applique des variations de stock (delta +/- par produit) sur l'état local et le cache.
@@ -4120,16 +4274,18 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }
       return p;
     });
-    const nextQty = new Map(next.filter(p => map.has(p.id)).map(p => [p.id, p.quantity] as [string, number]));
     setPosProducts(next);
     await safeSet(db.posProducts, next);
 
+    // Serveur : DELTA idempotent (jamais de quantité absolue, qui écrasait les
+    // ventes des autres postes et décomptait deux fois une vente encore en file).
+    // pushSync=false quand l'action métier ajuste déjà le stock serveur
+    // (vente via RPC, entrée/inventaire/retour via leur handler de synchro).
     if (pushSync) {
-      for (const [pid] of map) {
-        const newQty = nextQty.get(pid);
-        if (newQty !== undefined) {
-          await queueSyncAction('UPDATE_POS_PRODUCT', { id: pid, quantity: newQty });
-        }
+      const magasinId = PosMagasinService.getActiveMagasinId();
+      for (const [pid, delta] of map) {
+        if (!delta) continue;
+        await queueSyncAction('ADJUST_POS_STOCK', { id: uuidv4(), productId: pid, delta, magasinId });
       }
     }
     };
@@ -4220,14 +4376,18 @@ export function AppProvider({ children }: { children: ReactNode }) {
     await db.posTransactions.clear();
     await db.posPayments.clear();
     await db.posReturns.clear();
-    await queueSyncAction('CLEAR_POS_SALES_HISTORY', { confirmed: true });
+    // purgeId : rend la purge serveur idempotente et sert de pierre tombale.
+    await queueSyncAction('CLEAR_POS_SALES_HISTORY', { confirmed: true, purgeId: uuidv4(), tz: localTimeZone() });
   };
 
-  const deletePosMovementsByDateRange = async (startDate: string, endDate: string) => {
+  const deletePosMovementsByDateRange = async (startDate: string, endDate: string, magasinScope?: string) => {
+    // Périmètre magasin : identique à l'aperçu de l'écran Finance ('ALL' = tous).
+    const scopeMag = magasinScope && magasinScope !== 'ALL' ? magasinScope : null;
+    const inScopeTx = (t: PosTransaction) => !scopeMag || resolveTransactionMagasinId(t, posCashSessions) === scopeMag;
     // 1. Identifier et filtrer les transactions & paiements dans la plage
     const txsToDelete = posTransactions.filter(t => {
       const day = toLocalDayKey(t.date);
-      return day >= startDate && day <= endDate;
+      return day >= startDate && day <= endDate && inScopeTx(t);
     });
     const txIdsToDelete = new Set(txsToDelete.map(t => t.id));
 
@@ -4237,13 +4397,20 @@ export function AppProvider({ children }: { children: ReactNode }) {
     // 2. Filtrer les retours
     const nextReturns = posReturns.filter(r => {
       const day = toLocalDayKey(r.date);
-      return !(day >= startDate && day <= endDate) && !txIdsToDelete.has(r.transactionId || '');
+      const inRange = day >= startDate && day <= endDate && (!scopeMag || resolveReturnMagasinId(r, posTransactions) === scopeMag);
+      return !inRange && !txIdsToDelete.has(r.transactionId || '');
     });
 
-    // 3. Filtrer les sessions de caisse
+    // 3. Filtrer les sessions de caisse (seulement celles devenues vides,
+    // comme côté serveur)
+    const remainingSessionRefs = new Set<string>([
+      ...nextTxs.map(t => t.sessionId || ''),
+      ...nextReturns.map(r => r.sessionId || ''),
+    ]);
     const nextSessions = posCashSessions.filter(s => {
       const day = toLocalDayKey(s.openedAt);
-      return !(day >= startDate && day <= endDate);
+      const inRange = day >= startDate && day <= endDate && (!scopeMag || resolveSessionMagasinId(s) === scopeMag);
+      return !inRange || remainingSessionRefs.has(s.id);
     });
 
     setPosTransactions(nextTxs);
@@ -4256,7 +4423,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     await db.posReturns.setItem('data', nextReturns);
     await db.posCashSessions.setItem('data', nextSessions);
 
-    await queueSyncAction('DELETE_POS_MOVEMENTS_BY_RANGE', { startDate, endDate, confirmed: true });
+    await queueSyncAction('DELETE_POS_MOVEMENTS_BY_RANGE', { startDate, endDate, confirmed: true, purgeId: uuidv4(), tz: localTimeZone(), magasinId: scopeMag });
   };
 
   const addPosDiscount = async (discount: PosDiscount) => {
@@ -4295,6 +4462,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const newReturn = { 
       ...ret, 
       id: ret.id || uuidv4(), 
+      magasinId: ret.magasinId || PosMagasinService.getActiveMagasinId(),
       lines: ret.lines.map(l => ({ ...l, id: l.id || uuidv4() })),
       exchangeLines: ret.exchangeLines?.map(l => ({ ...l, id: l.id || uuidv4() }))
     };
@@ -4303,10 +4471,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
     await safeSet(db.posReturns, nextReturns);
     await queueSyncAction('INSERT_POS_RETURN', newReturn);
     
-    // Restore product quantities for returned items (stock + qty) with movement tracking
+    // Stock local uniquement : le stock serveur est réintégré par INSERT_POS_RETURN
+    // (journal idempotent). Avant, il était aussi poussé en absolu → compté deux fois.
     await adjustProductStock(
       newReturn.lines.map(l => ({ productId: l.productId, quantity: l.quantity })), 
-      true, 
+      false, 
       { type: 'Retour', reference: newReturn.returnNumber, createdBy: currentUser?.name || newReturn.createdBy, notes: 'Retour marchandise' }
     );
     
@@ -4314,7 +4483,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     if (newReturn.exchangeLines && newReturn.exchangeLines.length > 0) {
       await adjustProductStock(
         newReturn.exchangeLines.map(l => ({ productId: l.productId, quantity: -l.quantity })), 
-        true, 
+        false, 
         { type: 'Vente', reference: newReturn.returnNumber, createdBy: currentUser?.name || newReturn.createdBy, notes: 'Échange marchandise' }
       );
     }
@@ -4515,7 +4684,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
       email: result.email,
       role: result.role,
       serviceId: result.serviceId,
-      pin: user.pin,
       lastLogin: 'Jamais',
       active: true,
       posReturnsEnabled: user.posReturnsEnabled,
@@ -5843,11 +6011,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const visibleProspects = !canAccessProspects
     ? []
-    : currentUser?.role === 'Responsable'
-      ? prospects
-      : currentUser?.role === 'Commercial'
-        ? prospects.filter(p => p.commercialId === currentUser.id || p.responsibleId === currentUser.id)
-        : prospects.filter(p => p.callCenterAssigneeId === currentUser?.id);
+    : prospects.filter(prospect => canUserAccessProspect(currentUser, prospect));
   const visibleProspectIds = new Set(visibleProspects.map(prospect => prospect.id));
   const visibleProspectActivities = canAccessProspects
     ? prospectActivities.filter(activity => visibleProspectIds.has(activity.prospectId))

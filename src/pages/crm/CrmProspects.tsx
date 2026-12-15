@@ -40,8 +40,7 @@ export function CrmProspects() {
   const [draft, setDraft] = useState<ProspectDraft>(emptyDraft);
   const [convertingId, setConvertingId] = useState<string | null>(null);
   const callCenterUsers = users.filter(
-    user => ['Commercial', 'Responsable'].includes(user.role)
-      && user.crmCallCenterEnabled === true
+    user => user.crmCallCenterEnabled === true
       && user.active !== false
   );
 
@@ -221,7 +220,7 @@ export function CrmProspects() {
             <label>Affecter au Call Center
               <select className="table-input" value={draft.callCenterAssigneeId || ''} onChange={event => setDraft({ ...draft, callCenterAssigneeId: event.target.value || undefined })}>
                 <option value="">Non affecté</option>
-                {callCenterUsers.map(user => <option key={user.id} value={user.id}>{user.name}</option>)}
+                {callCenterUsers.map(user => <option key={user.id} value={user.id}>{user.name} ({user.role})</option>)}
               </select>
             </label>
             <label>Besoin identifié
@@ -252,7 +251,7 @@ export function CrmProspects() {
                   <td>{prospect.phone || '—'}<div style={{ color: 'var(--color-text-muted)', fontSize: 12 }}>{prospect.email || ''}</div></td>
                   <td>{prospect.interestLevel}</td>
                   <td>{prospect.status}</td>
-                  <td>{callCenterUsers.find(user => user.id === prospect.callCenterAssigneeId)?.name || 'Non affecté'}</td>
+                  <td>{users.find(user => user.id === prospect.callCenterAssigneeId)?.name || 'Non affecté'}</td>
                   <td>
                     <button
                       type="button"

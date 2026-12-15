@@ -69,14 +69,12 @@ async function fetchAll(table: string, select = '*'): Promise<any[] | null> {
     const PAGE = 1000;
     const out: any[] = [];
     for (let guard = 0; guard < 50; guard++) {
-      let q: any = supabase.from(table).select(select).range(out.length, out.length + PAGE - 1);
-      try {
-        q = q.order('created_at', { ascending: true });
-      } catch {
-        /* certaines tables n'ont pas created_at */
-      }
-      const res = await q;
-      if (res?.error) return guard === 0 ? null : out;
+      // Tri par id sur toutes les pages : pagination stable (created_at absent
+      // de certaines tables → 400 → la page 1 renvoyait null).
+      const from = guard * PAGE;
+      const res: any = await supabase.from(table).select(select).order('id', { ascending: true }).range(from, from + PAGE - 1);
+      // Une page en échec rend toute la lecture invalide (pas de vérité partielle).
+      if (res?.error) return null;
       const rows = res?.data;
       if (!Array.isArray(rows) || rows.length === 0) break;
       out.push(...rows);
@@ -252,7 +250,7 @@ export async function purgePosBrowserToServerTruth(day: string = PURGE_TARGET_DA
   let replayed = 0;
   let droppedQueue = 0;
   try {
-    const { queueSyncAction } = await import('./sync');
+    const { queueSyncAction, mutateSyncQueue } = await import('./sync');
     const queuedTxIds = new Set(queue.filter((a: any) => a?.type === 'INSERT_POS_TRANSACTION').map((a: any) => a?.payload?.id));
     const queuedSessionIds = new Set(queue.filter((a: any) => a?.type === 'INSERT_POS_CASH_SESSION').map((a: any) => a?.payload?.id));
     for (const t of beforeTxList) {
@@ -267,21 +265,25 @@ export async function purgePosBrowserToServerTruth(day: string = PURGE_TARGET_DA
       await queueSyncAction('INSERT_POS_CASH_SESSION', s);
       replayed++;
     }
-    // Retirer de la file les actions POS déjà matérialisées serveur (vrais doublons).
+    // Retirer de la file les seules CRÉATIONS déjà matérialisées serveur (vrais
+    // doublons). Les mises à jour (clôture de caisse, annulation de vente) ne
+    // sont JAMAIS retirées : l'existence de la ligne ne dit pas qu'elles y sont.
     const materialized = (a: any) => {
       const pid = a?.payload?.id;
       if (!pid) return false;
-      if (a.type === 'INSERT_POS_TRANSACTION' || a.type === 'UPDATE_POS_TRANSACTION') return serverIds.has(pid);
-      if (a.type === 'INSERT_POS_CASH_SESSION' || a.type === 'UPDATE_POS_CASH_SESSION') return serverSessionIds.has(pid);
+      if (a.type === 'INSERT_POS_TRANSACTION') return serverIds.has(pid);
+      if (a.type === 'INSERT_POS_CASH_SESSION') {
+        // Une ouverture rejouée porte aussi la clôture locale : retirée seulement
+        // si la session n'est pas clôturée localement.
+        return serverSessionIds.has(pid) && a.payload?.status !== 'Fermée';
+      }
       return false;
     };
-    const doomed = queue.filter(materialized);
-    if (doomed.length > 0) {
-      const doomedIds = new Set(doomed.map((a: any) => a?.id).filter(Boolean));
-      const kept = queue.filter((a: any) => !(a?.id && doomedIds.has(a.id)));
-      await db.syncQueue.setItem('queue', kept);
-      droppedQueue = doomed.length;
-    }
+    await mutateSyncQueue(current => {
+      const kept = current.filter((a: any) => !materialized(a));
+      droppedQueue = current.length - kept.length;
+      return kept;
+    });
     // syncErrors : conservées telles quelles (traces utiles, jamais purgées ici).
   } catch (e: any) {
     errors.push('Rejeu file : ' + (e?.message || e));

@@ -98,7 +98,9 @@ async function calculerMontantTheorique(
     .from('pos_transactions')
     .select('*, pos_payments(*)')
     .eq('cashier_id', payload.caissier_id)
-    .eq('status', 'Validée')
+    // Une vente « Retournée » a bien été encaissée : son remboursement est
+    // déduit plus bas. L'exclure retirait la vente ET son remboursement.
+    .in('status', ['Validée', 'Retournée'])
     .gte('date', dateDebut)
     .lte('date', endOfDay(dateFin));
 
@@ -135,14 +137,32 @@ async function calculerMontantTheorique(
     }
   }
 
-  // Récupérer les remboursements en espèces
-  const { data: remboursements, error: remError } = await supabaseAdmin
+  // Remboursements en espèces DE CE CAISSIER (avant : tous les caissiers
+  // confondus étaient déduits du montant théorique de chacun).
+  let remboursementsQuery = supabaseAdmin
     .from('pos_returns')
     .select('*')
     .eq('status', 'Traité')
     .gte('date', dateDebut)
     .lte('date', endOfDay(dateFin));
 
+  if (sessionId) {
+    remboursementsQuery = remboursementsQuery.eq('session_id', sessionId);
+  } else {
+    const { data: caissierSessions, error: sessErr } = await supabaseAdmin
+      .from('pos_cash_sessions')
+      .select('id')
+      .eq('cashier_id', payload.caissier_id)
+      .lte('opened_at', endOfDay(dateFin));
+    if (sessErr) throw sessErr;
+    const sessionIds = (caissierSessions || []).map((s: any) => s.id).filter(Boolean);
+    // Retours rattachés à une session du caissier, ou (legacy sans session) créés par lui.
+    const orFilters = [`created_by.eq.${payload.caissier_id}`];
+    if (sessionIds.length > 0) orFilters.push(`session_id.in.(${sessionIds.join(',')})`);
+    remboursementsQuery = remboursementsQuery.or(orFilters.join(','));
+  }
+
+  const { data: remboursements, error: remError } = await remboursementsQuery;
   if (remError) throw remError;
 
   let remboursementsEspeces = 0;
@@ -211,7 +231,7 @@ async function getTransactionsDisponibles(
     .from('pos_transactions')
     .select('*, pos_payments(*)')
     .eq('cashier_id', payload.caissier_id)
-    .eq('status', 'Validée')
+    .in('status', ['Validée', 'Retournée'])
     .gte('date', dateDebut)
     .lte('date', endOfDay(dateFin))
     .order('date', { ascending: true });
@@ -224,7 +244,8 @@ async function getTransactionsDisponibles(
     .select('transaction_id');
 
   const idsUtilises = new Set((transactionsUtilisees || []).map((t: any) => t.transaction_id));
-  const transactionsDisponibles = (transactions || []).filter((t: any) => !idsUtilisees.has(t.id));
+  // (corrige aussi une faute de frappe idsUtilisees → ReferenceError à l'exécution)
+  const transactionsDisponibles = (transactions || []).filter((t: any) => !idsUtilises.has(t.id));
 
   return transactionsDisponibles;
 }
