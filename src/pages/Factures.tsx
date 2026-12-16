@@ -35,6 +35,7 @@ import { CrmUserFilter, CRM_UNASSIGNED_USER } from '../components/crm/CrmUserFil
 import { Modal } from '../components/ui/Modal';
 import type { Invoice, InvoiceStatus } from '../types/crmModules';
 import toast from 'react-hot-toast';
+import { COMMISSION_BENEFICIARY_ROLES } from '../config/crmModuleAccess';
 
 const MONTH_NAMES = [
   { num: 1, name: 'Janvier', short: 'Jan' },
@@ -161,15 +162,32 @@ export function Factures() {
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
+  // Bénéficiaires possibles d'une commission : comptes commerciaux, responsables et Direction.
+  const commissionBeneficiaries = useMemo(
+    () => users.filter(u => (COMMISSION_BENEFICIARY_ROLES as readonly string[]).includes(u.role || '')),
+    [users]
+  );
+  const normalizePersonName = (name: string) =>
+    name.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const findBeneficiaryByName = (name: string) => {
+    const key = normalizePersonName(name);
+    if (!key) return undefined;
+    const reversed = key.split(' ').reverse().join(' ');
+    return commissionBeneficiaries.find(u => {
+      const n = normalizePersonName(u.name || '');
+      return n === key || n === reversed;
+    });
+  };
+
   const filteredUsersForModal = useMemo(() => {
-    if (!commercialSearchTerm.trim()) return users;
+    if (!commercialSearchTerm.trim()) return commissionBeneficiaries;
     const term = commercialSearchTerm.toLowerCase();
-    return users.filter(u => 
+    return commissionBeneficiaries.filter(u => 
       u.name.toLowerCase().includes(term) || 
       (u.role && u.role.toLowerCase().includes(term)) ||
       (u.email && u.email.toLowerCase().includes(term))
     );
-  }, [users, commercialSearchTerm]);
+  }, [commissionBeneficiaries, commercialSearchTerm]);
 
   const handleSelectCommercial = (user: { id: string; name: string }) => {
     setFormCommercialId(user.id);
@@ -320,7 +338,11 @@ export function Factures() {
     const commissionAmount = Number(formCommissionAmount) || 0;
     const hinovMargin = Math.max(0, grossMargin - commissionAmount);
     const remainingAmount = Math.max(0, formAmountToPay - formAmountPaid);
-    const commissionRate = grossMargin > 0 ? Math.round((commissionAmount / grossMargin) * 100) : 0;
+    const commissionRate = grossMargin > 0 ? Math.round((commissionAmount * 10000) / grossMargin) / 100 : 0;
+    if (isDirector && commissionAmount > 0 && !formCommercialId) {
+      toast.error('Choisissez le commercial bénéficiaire de la commission.');
+      return;
+    }
 
     const baseNumber = `FAC-${periodYear}-${String(periodMonth).padStart(2, '0')}`;
     const existingNumbers = new Set(invoices.map(i => i.invoiceNumber));
@@ -552,7 +574,9 @@ export function Factures() {
 
             if (amountToPay > 0 || clientName.length > 1) {
               const grossMargin = Math.max(0, amountToPay - amountUsed);
-              const hasCommercial = commercialName.trim() !== '';
+              // Commission uniquement si le nom correspond à un compte utilisateur.
+              const beneficiary = findBeneficiaryByName(commercialName);
+              const hasCommercial = !!beneficiary;
               const commissionRate = hasCommercial ? 10 : 0;
               const commissionAmount = hasCommercial ? Math.round(grossMargin * 0.1) : 0;
               const hinovMargin = Math.max(0, grossMargin - commissionAmount);
@@ -561,7 +585,8 @@ export function Factures() {
               await addInvoice({
                 invoiceNumber: `FAC-${periodYear}-${String(periodMonth).padStart(2, '0')}-${Math.floor(1000 + Math.random() * 9000)}`,
                 clientName,
-                commercialName: commercialName || undefined,
+                commercialId: beneficiary?.id,
+                commercialName: beneficiary?.name || commercialName || undefined,
                 serviceName: serviceName || 'INFORMATIQUE',
                 category: category || undefined,
                 periodYear,
@@ -1812,12 +1837,13 @@ export function Factures() {
                   </label>
                   
                   <div
-                    onClick={() => setIsCommercialDropdownOpen(!isCommercialDropdownOpen)}
+                    onClick={() => { if (isDirector) setIsCommercialDropdownOpen(!isCommercialDropdownOpen); }}
+                    title={isDirector ? undefined : 'Le bénéficiaire de la commission est fixé par la Direction'}
                     className="table-input"
                     style={{
                       width: '100%',
                       padding: '8px 12px',
-                      cursor: 'pointer',
+                      cursor: isDirector ? 'pointer' : 'not-allowed',
                       display: 'flex',
                       alignItems: 'center',
                       justifyContent: 'space-between',
@@ -1838,7 +1864,7 @@ export function Factures() {
                       )}
                     </div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-                      {formCommercialName && (
+                      {formCommercialName && isDirector && (
                         <button
                           type="button"
                           onClick={(e) => {
@@ -2112,7 +2138,7 @@ export function Factures() {
                       <label style={{ fontSize: '0.75rem', fontWeight: 700, textTransform: 'uppercase', color: '#7C3AED' }}>
                         Prime Commercial (FCFA)
                       </label>
-                      {formGrossMargin > 0 && (
+                      {formGrossMargin > 0 && isDirector && (
                         <button
                           type="button"
                           onClick={() => setFormCommissionAmount(Math.round(formGrossMargin * 0.1))}
@@ -2139,8 +2165,13 @@ export function Factures() {
                       onChange={handleFormattedNumberChange(setFormCommissionAmount)}
                       placeholder="Ex: 50 000"
                       className="table-input"
-                      style={{ width: '100%', padding: '8px 10px', fontWeight: 700, color: '#7C3AED', fontSize: '1.05rem' }}
+                      disabled={!isDirector}
+                      title={isDirector ? undefined : 'Montant fixé par la Direction'}
+                      style={{ width: '100%', padding: '8px 10px', fontWeight: 700, color: '#7C3AED', fontSize: '1.05rem', opacity: isDirector ? 1 : 0.7 }}
                     />
+                    {!isDirector && (
+                      <div style={{ fontSize: '0.7rem', color: 'var(--color-text-muted)', marginTop: '3px' }}>Fixée par la Direction</div>
+                    )}
                   </div>
 
                   {/* 4. Total Payé */}

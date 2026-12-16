@@ -13,7 +13,7 @@ import { productService } from '../features/products/services/ProductService';
 import { toLocalDayKey } from '../lib/dates';
 import { platform } from '../platform';
 import { PosMagasinService } from '../features/pos/services/PosMagasinService';
-import { isCrmUserModuleRole } from '../config/crmModuleAccess';
+import { isCrmUserModuleRole, isCommissionManagerRole } from '../config/crmModuleAccess';
 
 const isUuid = (value?: string) => !!value && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
 
@@ -5851,8 +5851,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const totalAmount = Number(invoiceData.totalAmount) || 0;
     const costAmount = Number(invoiceData.costAmount) || 0;
     const grossMargin = Math.max(0, totalAmount - costAmount);
-    const commissionRate = invoiceData.commissionRate !== undefined ? Number(invoiceData.commissionRate) : 10;
-    const commissionAmount = grossMargin > 0 ? Math.round(grossMargin * (commissionRate / 100)) : 0;
+    // Le montant de commission saisi fait foi ; seule la Direction le fixe
+    // (même règle que le trigger serveur invoices_guard_commission).
+    const canSetCommission = isCommissionManagerRole(currentUser?.role);
+    const requestedCommission = invoiceData.commissionAmount !== undefined
+      ? Number(invoiceData.commissionAmount) || 0
+      : (grossMargin > 0 ? Math.round(grossMargin * ((Number(invoiceData.commissionRate) || 0) / 100)) : 0);
+    const commissionAmount = canSetCommission ? Math.max(0, Math.round(requestedCommission)) : 0;
+    const commissionRate = grossMargin > 0 ? Math.round((commissionAmount * 10000) / grossMargin) / 100 : 0;
     const hinovMargin = Math.max(0, grossMargin - commissionAmount);
 
     // Détermination de la période
@@ -5919,15 +5925,24 @@ export function AppProvider({ children }: { children: ReactNode }) {
     const totalAmount = data.totalAmount !== undefined ? Number(data.totalAmount) : (existing.totalAmount || 0);
     const costAmount = data.costAmount !== undefined ? Number(data.costAmount) : (existing.costAmount || 0);
     const grossMargin = Math.max(0, totalAmount - costAmount);
-    const commissionRate = data.commissionRate !== undefined ? Number(data.commissionRate) : (existing.commissionRate ?? 10);
-    const commissionAmount = grossMargin > 0 ? Math.round(grossMargin * (commissionRate / 100)) : 0;
+    const canSetCommission = isCommissionManagerRole(currentUser?.role);
+    const requestedCommission = data.commissionAmount !== undefined
+      ? Number(data.commissionAmount) || 0
+      : (data.commissionRate !== undefined
+          ? (grossMargin > 0 ? Math.round(grossMargin * ((Number(data.commissionRate) || 0) / 100)) : 0)
+          : (existing.commissionAmount || 0));
+    const commissionAmount = canSetCommission ? Math.max(0, Math.round(requestedCommission)) : (existing.commissionAmount || 0);
+    const commissionRate = grossMargin > 0 ? Math.round((commissionAmount * 10000) / grossMargin) / 100 : 0;
     const hinovMargin = Math.max(0, grossMargin - commissionAmount);
+    // Le bénéficiaire de la commission n'est modifiable que par la Direction.
+    const commercialLock = canSetCommission ? {} : { commercialId: existing.commercialId, commercialName: existing.commercialName };
     const amountPaid = data.amountPaid !== undefined ? Number(data.amountPaid) : (existing.amountPaid || 0);
     const remainingAmount = data.remainingAmount !== undefined ? Number(data.remainingAmount) : Math.max(0, totalAmount - amountPaid);
 
     const updated: Invoice = {
       ...existing,
       ...data,
+      ...commercialLock,
       id,
       // Le créateur d'origine est conservé : la page Factures envoyait l'éditeur
       // courant, ce qui retirait la facture à son auteur à chaque modification.

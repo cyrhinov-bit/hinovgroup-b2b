@@ -83,3 +83,13 @@ export const CRM_MODULE_ACCESS = {
 export function isCrmModuleAvailable(moduleKey: CrmModuleKey, role: string): boolean {
   return CRM_MODULE_ACCESS[moduleKey].some(allowedRole => allowedRole === role);
 }
+
+/** Rôles qui fixent les commissions des factures et les paient (miroir de is_direction()). */
+export const COMMISSION_MANAGER_ROLES = ['SuperAdmin', 'Directeur', 'Directeur adjoint'] as const;
+
+export function isCommissionManagerRole(role?: string | null): boolean {
+  return !!role && (COMMISSION_MANAGER_ROLES as readonly string[]).includes(role);
+}
+
+/** Rôles pouvant être bénéficiaires d'une commission de facture. */
+export const COMMISSION_BENEFICIARY_ROLES = ['Commercial', 'Responsable', 'Directeur', 'Directeur adjoint'] as const;

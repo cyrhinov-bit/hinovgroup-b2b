@@ -1,378 +1,532 @@
-import React, { useState } from 'react';
-import { Search, DollarSign, CheckCircle, Clock, AlertCircle, Filter, UserCheck, Award, ArrowUpRight } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Award, Banknote, CheckCircle, Clock, Hourglass, RefreshCw, Search, Undo2, User, Wallet } from 'lucide-react';
+import toast from 'react-hot-toast';
 import { useAppContext } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import { useConfirm } from '../../components/ConfirmModal';
-import type { CommissionPrestation, StatutCommission, TypeBeneficiaire } from '../../types/crmModules';
-import { YearMonthNavigator } from '../../components/YearMonthNavigator';
-import { getYearMonth, MONTH_NAMES } from '../../lib/period';
+import { Modal } from '../../components/ui/Modal';
+import { supabase } from '../../lib/supabase';
+import { isCommissionManagerRole } from '../../config/crmModuleAccess';
+
+/**
+ * Commissions calculées sur les factures (Suivi factures).
+ *  - montant fixé par la Direction sur chaque facture ;
+ *  - acquise au prorata de l'encaissé (commission × payé / total) ;
+ *  - payée par la Direction (paiements partiels, répartis sur les factures les plus anciennes) ;
+ *  - facture annulée après paiement : le trop-perçu est retenu sur les commissions suivantes.
+ */
+
+type CommissionStatus = 'A_VENIR' | 'ACQUISE' | 'PARTIELLE' | 'PAYEE' | 'ANNULEE' | 'A_RETENIR';
+
+interface InvoiceCommission {
+  invoice_id: string;
+  invoice_number: string;
+  client_nom: string | null;
+  beneficiary_id: string;
+  issue_date: string | null;
+  invoice_status: string;
+  total_amount: number;
+  invoice_paid: number;
+  gross_margin: number;
+  commission_rate: number;
+  commission_amount: number;
+  due_amount: number;
+  earned_amount: number;
+  paid_amount: number;
+  balance: number;
+  commission_status: CommissionStatus;
+}
+
+interface PayoutLine { invoice_id: string; amount: number }
+interface Payout {
+  id: string;
+  beneficiary_id: string;
+  amount: number;
+  method: string;
+  payment_date: string;
+  reference: string | null;
+  notes: string | null;
+  paid_by: string | null;
+  mouvement_caisse_id: string | null;
+  created_at: string;
+  commission_payout_lines: PayoutLine[];
+}
+
+interface Summary {
+  beneficiaryId: string;
+  due: number;
+  earned: number;
+  paid: number;
+  upcoming: number;
+  withheld: number;
+  payable: number;
+  invoices: number;
+}
+
+const METHODS: Record<string, string> = {
+  ESPECES: 'Espèces',
+  VIREMENT: 'Virement',
+  MOBILE_MONEY: 'Mobile Money',
+  CHEQUE: 'Chèque',
+};
+
+const STATUS_STYLE: Record<CommissionStatus, { label: string; color: string; bg: string }> = {
+  A_VENIR: { label: 'À venir (facture non encaissée)', color: '#64748B', bg: 'rgba(100,116,139,0.12)' },
+  ACQUISE: { label: 'Acquise — à payer', color: '#2563EB', bg: 'rgba(37,99,235,0.12)' },
+  PARTIELLE: { label: 'Payée partiellement', color: '#CA8A04', bg: 'rgba(234,179,8,0.15)' },
+  PAYEE: { label: 'Payée', color: '#10B981', bg: 'rgba(16,185,129,0.15)' },
+  ANNULEE: { label: 'Facture annulée', color: '#DC2626', bg: 'rgba(220,38,38,0.1)' },
+  A_RETENIR: { label: 'Trop-perçu à retenir', color: '#DC2626', bg: 'rgba(220,38,38,0.1)' },
+};
+
+const fmt = (n: number) => `${Math.round(Number(n) || 0).toLocaleString('fr-FR')} F`;
+const fmtDate = (d?: string | null) => (d ? new Date(d).toLocaleDateString('fr-FR') : '-');
+const today = () => new Date().toISOString().slice(0, 10);
+
+function summarize(beneficiaryId: string, rows: InvoiceCommission[]): Summary {
+  const s: Summary = { beneficiaryId, due: 0, earned: 0, paid: 0, upcoming: 0, withheld: 0, payable: 0, invoices: rows.length };
+  let net = 0;
+  for (const r of rows) {
+    const due = Number(r.due_amount) || 0;
+    const earned = Number(r.earned_amount) || 0;
+    const balance = Number(r.balance) || 0;
+    s.due += due;
+    s.earned += earned;
+    s.paid += Number(r.paid_amount) || 0;
+    s.upcoming += Math.max(0, due - earned);
+    if (balance < 0) s.withheld += -balance;
+    net += balance;
+  }
+  s.payable = Math.max(0, net);
+  return s;
+}
+
+function Kpi({ label, value, color, icon }: { label: string; value: number; color: string; icon: React.ReactNode }) {
+  return (
+    <div className="card" style={{ padding: '14px 16px', borderLeft: `4px solid ${color}` }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6, color: 'var(--color-text-muted)', fontSize: '0.8rem', marginBottom: 4 }}>
+        {icon} {label}
+      </div>
+      <div style={{ fontSize: '1.3rem', fontWeight: 700, color }}>{fmt(value)}</div>
+    </div>
+  );
+}
+
+function StatusBadge({ status }: { status: CommissionStatus }) {
+  const st = STATUS_STYLE[status] || STATUS_STYLE.A_VENIR;
+  return <span className="badge-status" style={{ background: st.bg, color: st.color, fontWeight: 600 }}>{st.label}</span>;
+}
 
 export function CrmCommissions() {
-  const { crmCommissions, crmPrestations, crmCaisse, users, updateCrmCommissionStatus, payerCrmCommission } = useAppContext();
+  const { users } = useAppContext();
   const { currentUser: authUser } = useAuth();
   const currentUser = users.find(u => u.id === authUser?.id) || authUser;
-  const isDirecteur = ['Directeur', 'Directeur adjoint', 'SuperAdmin'].includes(currentUser?.role || '');
+  const isManager = isCommissionManagerRole(currentUser?.role);
   const { confirm } = useConfirm();
 
-  const [searchTerm, setSearchTerm] = useState('');
-  const [statusFilter, setStatusFilter] = useState<string>('ALL');
-  const [typeFilter, setTypeFilter] = useState<string>('ALL');
-  const now = new Date();
-  const currentYear = now.getFullYear();
-  const currentMonth = now.getMonth() + 1;
-  const [selectedYear, setSelectedYear] = useState(currentYear);
-  const [selectedMonth, setSelectedMonth] = useState(currentMonth);
+  const [rows, setRows] = useState<InvoiceCommission[]>([]);
+  const [payouts, setPayouts] = useState<Payout[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
-  // Payment Modal
-  const [payingCommission, setPayingCommission] = useState<CommissionPrestation | null>(null);
-  const [paymentMode, setPaymentMode] = useState<string>('ESPECES');
-  const [isPaying, setIsPaying] = useState(false);
+  const [tab, setTab] = useState<'BENEFICIAIRES' | 'JOURNAL'>('BENEFICIAIRES');
+  const [selectedBeneficiary, setSelectedBeneficiary] = useState<string | null>(null);
+  const [statusFilter, setStatusFilter] = useState<'ALL' | CommissionStatus>('ALL');
+  const [search, setSearch] = useState('');
 
-  // Scopage : direction = tout, autres = uniquement ses propres commissions
-  const allowedCommissions = isDirecteur
-    ? crmCommissions
-    : crmCommissions.filter(c => (c as any).beneficiaire_id === currentUser?.id || (c as any).cree_par === currentUser?.id);
+  // Paiement
+  const [payFor, setPayFor] = useState<Summary | null>(null);
+  const [payAmount, setPayAmount] = useState(0);
+  const [payMethod, setPayMethod] = useState('ESPECES');
+  const [payDate, setPayDate] = useState(today());
+  const [payReference, setPayReference] = useState('');
+  const [payNotes, setPayNotes] = useState('');
+  const [payRecordCash, setPayRecordCash] = useState(true);
+  const [paying, setPaying] = useState(false);
 
-  const commissionPeriod = (commission: CommissionPrestation) => {
-    const prestation = crmPrestations.find(p => p.id === commission.prestation_id);
-    return getYearMonth(
-      commission.date_reglement || prestation?.date_creation || prestation?.date_commande || commission.created_at,
-      currentYear,
-      currentMonth
-    );
-  };
-  const availableYears = Array.from(new Set([
-    currentYear,
-    ...allowedCommissions.map(c => commissionPeriod(c).year)
-  ])).sort((a, b) => b - a);
-  const monthCounts = MONTH_NAMES.map((_, index) =>
-    allowedCommissions.filter(c => {
-      const period = commissionPeriod(c);
-      return period.year === selectedYear && period.month === index + 1;
-    }).length
+  const userName = useCallback((id?: string | null) => users.find(u => u.id === id)?.name || 'Utilisateur inconnu', [users]);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setLoadError(null);
+    const [c, p] = await Promise.all([
+      supabase.from('invoice_commissions').select('*').order('issue_date', { ascending: false }),
+      supabase
+        .from('commission_payouts')
+        .select('*, commission_payout_lines(invoice_id, amount)')
+        .order('payment_date', { ascending: false })
+        .order('created_at', { ascending: false }),
+    ]);
+    if (c.error || p.error) {
+      setLoadError((c.error || p.error)?.message || 'Erreur de chargement');
+    } else {
+      setRows((c.data || []) as InvoiceCommission[]);
+      setPayouts((p.data || []) as Payout[]);
+    }
+    setLoading(false);
+  }, []);
+
+  useEffect(() => { void load(); }, [load]);
+
+  // Un commercial / responsable ne voit que lui-même (RLS côté serveur en plus).
+  const effectiveBeneficiary = isManager ? selectedBeneficiary : (currentUser?.id || null);
+
+  const summaries = useMemo(() => {
+    const byBenef = new Map<string, InvoiceCommission[]>();
+    for (const r of rows) {
+      const list = byBenef.get(r.beneficiary_id) || [];
+      list.push(r);
+      byBenef.set(r.beneficiary_id, list);
+    }
+    return Array.from(byBenef.entries())
+      .map(([id, list]) => summarize(id, list))
+      .sort((a, b) => b.payable - a.payable || b.due - a.due);
+  }, [rows]);
+
+  const globalSummary = useMemo(() => summarize('ALL', rows), [rows]);
+
+  const beneficiaryRows = useMemo(() => {
+    if (!effectiveBeneficiary) return [];
+    const term = search.trim().toLowerCase();
+    return rows
+      .filter(r => r.beneficiary_id === effectiveBeneficiary)
+      .filter(r => statusFilter === 'ALL' || r.commission_status === statusFilter)
+      .filter(r => !term || r.invoice_number.toLowerCase().includes(term) || (r.client_nom || '').toLowerCase().includes(term));
+  }, [rows, effectiveBeneficiary, statusFilter, search]);
+
+  const beneficiarySummary = useMemo(
+    () => (effectiveBeneficiary ? summarize(effectiveBeneficiary, rows.filter(r => r.beneficiary_id === effectiveBeneficiary)) : null),
+    [rows, effectiveBeneficiary]
   );
 
-  const filteredCommissions = allowedCommissions.filter(c => {
-    const period = commissionPeriod(c);
-    if (period.year !== selectedYear || period.month !== selectedMonth) return false;
-    const prest = crmPrestations.find(p => p.id === c.prestation_id);
-    const ref = prest?.reference || '';
-    const matchesSearch =
-      (c.beneficiaire_nom || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
-      ref.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      c.type_beneficiaire.toLowerCase().includes(searchTerm.toLowerCase());
-    const matchesStatus = statusFilter === 'ALL' || c.statut === statusFilter;
-    const matchesType = typeFilter === 'ALL' || c.type_beneficiaire === typeFilter;
-    return matchesSearch && matchesStatus && matchesType;
-  });
+  const beneficiaryPayouts = useMemo(
+    () => payouts.filter(p => !effectiveBeneficiary || p.beneficiary_id === effectiveBeneficiary),
+    [payouts, effectiveBeneficiary]
+  );
 
-  // KPIs (les statuts legacy A_VALIDER/A_PAYER comptent comme en attente)
-  const isPendingStatus = (s: string) => s === 'EN_ATTENTE' || s === 'A_VALIDER' || s === 'A_PAYER';
-  const totalEnAttente = allowedCommissions.filter(c => isPendingStatus(c.statut)).reduce((sum, c) => sum + (c.montant || 0), 0);
-  const totalValidees = allowedCommissions.filter(c => c.statut === 'VALIDEE').reduce((sum, c) => sum + (c.montant || 0), 0);
-  const totalPayees = allowedCommissions.filter(c => c.statut === 'PAYEE').reduce((sum, c) => sum + (c.montant || 0), 0);
-  const totalGeneral = allowedCommissions.filter(c => c.statut !== 'ANNULEE').reduce((sum, c) => sum + (c.montant || 0), 0);
+  const invoiceNumber = useCallback((invoiceId: string) => rows.find(r => r.invoice_id === invoiceId)?.invoice_number || 'Facture', [rows]);
 
-  const handleValidate = async (comm: CommissionPrestation) => {
-    await updateCrmCommissionStatus(comm.id, 'VALIDEE');
+  const openPay = (s: Summary) => {
+    setPayFor(s);
+    setPayAmount(s.payable);
+    setPayMethod('ESPECES');
+    setPayDate(today());
+    setPayReference('');
+    setPayNotes('');
+    setPayRecordCash(true);
   };
 
-  const handleOpenPay = (comm: CommissionPrestation) => {
-    setPayingCommission(comm);
-    setPaymentMode('ESPECES');
+  const submitPay = async () => {
+    if (!payFor) return;
+    const amount = Math.round(Number(payAmount) || 0);
+    if (amount <= 0) { toast.error('Saisissez un montant supérieur à zéro.'); return; }
+    if (amount > payFor.payable) { toast.error(`Le montant dépasse le reste à payer (${fmt(payFor.payable)}).`); return; }
+    setPaying(true);
+    const { error } = await supabase.rpc('pay_invoice_commissions', {
+      p_beneficiary: payFor.beneficiaryId,
+      p_amount: amount,
+      p_method: payMethod,
+      p_payment_date: payDate,
+      p_reference: payReference.trim() || null,
+      p_notes: payNotes.trim() || null,
+      p_invoice_ids: null,
+      p_record_cash: payRecordCash,
+    });
+    setPaying(false);
+    if (error) { toast.error(`Paiement refusé : ${error.message}`); return; }
+    toast.success(`Paiement de ${fmt(amount)} enregistré pour ${userName(payFor.beneficiaryId)}.`);
+    setPayFor(null);
+    await load();
   };
 
-  const handleConfirmPay = async () => {
-    if (!payingCommission || isPaying) return;
-    // Provision : même règle que la saisie manuelle en Caisse (pas de solde négatif)
-    const soldeCaisse = crmCaisse.reduce((s, m) => s + (m.type === 'ENTREE' ? (m.montant || 0) : -(m.montant || 0)), 0);
-    if ((payingCommission.montant || 0) > soldeCaisse) {
-      alert(`Provision insuffisante : solde caisse ${soldeCaisse.toLocaleString('fr-FR')} FCFA pour ${((payingCommission.montant || 0)).toLocaleString('fr-FR')} FCFA à décaisser.`);
-      return;
-    }
-    setIsPaying(true);
-    try {
-      const ok = await payerCrmCommission(payingCommission.id, paymentMode);
-      if (!ok) {
-        alert('Paiement impossible : commission déjà payée, annulée, ou provision insuffisante. Aucun décaissement effectué.');
-      }
-      setPayingCommission(null);
-    } finally {
-      setIsPaying(false);
-    }
+  const cancelPayout = (p: Payout) => {
+    confirm({
+      title: 'Annuler le paiement',
+      message: `Annuler le paiement de ${fmt(p.amount)} du ${fmtDate(p.payment_date)} à ${userName(p.beneficiary_id)} ?${p.mouvement_caisse_id ? ' La sortie de caisse associée sera aussi supprimée.' : ''}`,
+      confirmLabel: 'Annuler le paiement',
+      onConfirm: async () => {
+        const { error } = await supabase.rpc('cancel_commission_payout', { p_payout: p.id });
+        if (error) { toast.error(`Annulation refusée : ${error.message}`); return; }
+        toast.success('Paiement annulé.');
+        await load();
+      },
+    });
   };
 
-  const getTypeBadge = (type: TypeBeneficiaire) => {
-    switch (type) {
-      case 'APPORTEUR':
-        return <span className="badge-status" style={{ background: 'rgba(217, 119, 6, 0.12)', color: '#D97706', fontWeight: 600 }}>Apporteur d'affaires</span>;
-      case 'AGENT_COMMERCIAL':
-        return <span className="badge-status" style={{ background: 'rgba(37, 99, 235, 0.12)', color: '#2563EB', fontWeight: 600 }}>Agent Commercial</span>;
-      case 'RESPONSABLE':
-        return <span className="badge-status" style={{ background: 'rgba(124, 58, 237, 0.12)', color: '#7C3AED', fontWeight: 600 }}>Resp. Technique / Service</span>;
-    }
-  };
-
-  const getStatusBadge = (statut: StatutCommission) => {
-    switch (statut) {
-      case 'EN_ATTENTE':
-      case 'A_VALIDER':
-      case 'A_PAYER':
-        return <span className="badge-status" style={{ background: 'rgba(234, 179, 8, 0.15)', color: '#CA8A04' }}>En attente</span>;
-      case 'VALIDEE':
-        return <span className="badge-status" style={{ background: 'rgba(37, 99, 235, 0.15)', color: '#2563EB', fontWeight: 600 }}>Validée (À payer)</span>;
-      case 'PAYEE':
-        return <span className="badge-status" style={{ background: 'rgba(16, 185, 129, 0.15)', color: '#10B981', fontWeight: 600 }}>Payée / Liquidée</span>;
-      case 'ANNULEE':
-        return <span className="badge-status bg-error">Annulée</span>;
-      default:
-        return <span className="badge-status" style={{ background: 'rgba(100, 116, 139, 0.12)', color: '#64748B' }}>{statut}</span>;
-    }
-  };
-
-  if (!isDirecteur && currentUser?.crmCommissionsEnabled === false) {
+  if (!isManager && currentUser?.crmCommissionsEnabled === false) {
     return (
       <div className="dashboard" style={{ textAlign: 'center', padding: '60px 20px' }}>
         <Award size={48} color="var(--color-error)" style={{ margin: '0 auto 16px' }} />
         <h2>Module Commissions non activé</h2>
-        <p style={{ color: 'var(--color-text-muted)' }}>
-          Ce module n'est pas activé sur votre profil utilisateur. Veuillez contacter la Direction.
-        </p>
+        <p style={{ color: 'var(--color-text-muted)' }}>Ce module n'est pas activé sur votre profil. Contactez la Direction.</p>
       </div>
     );
   }
 
-  return (
-    <div className="dashboard">
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '24px', flexWrap: 'wrap', gap: '12px' }}>
-        <div>
-          <h2>Gestion des Commissions d'Affaires</h2>
-          <p style={{ color: 'var(--color-text-muted)', fontSize: '0.9rem', marginTop: '4px' }}>
-            Validation et liquidation des rétributions financières (Apporteurs, Commerciaux, Responsables).
-          </p>
-        </div>
-      </div>
+  const kpis = (s: Summary | null) => s && (
+    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 14, marginBottom: 20 }}>
+      <Kpi label="À venir (non encaissé)" value={s.upcoming} color="#64748B" icon={<Hourglass size={14} />} />
+      <Kpi label="Acquises (encaissé)" value={s.earned} color="#2563EB" icon={<Clock size={14} />} />
+      <Kpi label="Déjà payées" value={s.paid} color="#10B981" icon={<CheckCircle size={14} />} />
+      <Kpi label="Reste à payer" value={s.payable} color="#7C3AED" icon={<Wallet size={14} />} />
+      {s.withheld > 0 && <Kpi label="Trop-perçu à retenir" value={s.withheld} color="#DC2626" icon={<Undo2 size={14} />} />}
+    </div>
+  );
 
-      <YearMonthNavigator
-        years={availableYears}
-        selectedYear={selectedYear}
-        selectedMonth={selectedMonth}
-        monthCounts={monthCounts}
-        onYearChange={setSelectedYear}
-        onMonthChange={setSelectedMonth}
-      />
-
-      {/* KPI Cards */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '16px', marginBottom: '24px' }}>
-        <div className="card" style={{ padding: '16px', borderLeft: '4px solid #CA8A04' }}>
-          <div style={{ color: 'var(--color-text-muted)', fontSize: '0.8rem', marginBottom: '4px' }}>En attente de validation</div>
-          <div style={{ fontSize: '1.35rem', fontWeight: 700, color: '#CA8A04' }}>
-            {totalEnAttente.toLocaleString('fr-FR')} FCFA
-          </div>
-        </div>
-
-        <div className="card" style={{ padding: '16px', borderLeft: '4px solid #2563EB' }}>
-          <div style={{ color: 'var(--color-text-muted)', fontSize: '0.8rem', marginBottom: '4px' }}>Validées (Prêtes à payer)</div>
-          <div style={{ fontSize: '1.35rem', fontWeight: 700, color: '#2563EB' }}>
-            {totalValidees.toLocaleString('fr-FR')} FCFA
-          </div>
-        </div>
-
-        <div className="card" style={{ padding: '16px', borderLeft: '4px solid #10B981' }}>
-          <div style={{ color: 'var(--color-text-muted)', fontSize: '0.8rem', marginBottom: '4px' }}>Total Commissions Payées</div>
-          <div style={{ fontSize: '1.35rem', fontWeight: 700, color: '#10B981' }}>
-            {totalPayees.toLocaleString('fr-FR')} FCFA
-          </div>
-        </div>
-
-        <div className="card" style={{ padding: '16px' }}>
-          <div style={{ color: 'var(--color-text-muted)', fontSize: '0.8rem', marginBottom: '4px' }}>Volume Total Rétributions</div>
-          <div style={{ fontSize: '1.35rem', fontWeight: 700 }}>
-            {totalGeneral.toLocaleString('fr-FR')} FCFA
-          </div>
-        </div>
-      </div>
-
-      {/* Filter / Search Bar */}
-      <div className="card" style={{ marginBottom: '20px', padding: '12px 16px', display: 'flex', gap: '12px', flexWrap: 'wrap', alignItems: 'center' }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flex: 1, minWidth: '220px' }}>
-          <Search size={18} color="var(--color-text-muted)" />
+  const invoiceCards = (
+    <>
+      <div className="card" style={{ marginBottom: 16, padding: '10px 14px', display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'center' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 1, minWidth: 200 }}>
+          <Search size={16} color="var(--color-text-muted)" />
           <input
             type="text"
-            placeholder="Rechercher par bénéficiaire, commande..."
-            value={searchTerm}
-            onChange={e => setSearchTerm(e.target.value)}
-            style={{
-              flex: 1,
-              border: 'none',
-              outline: 'none',
-              background: 'transparent',
-              fontSize: '0.9rem',
-              color: 'var(--color-text)'
-            }}
+            placeholder="Rechercher une facture ou un client..."
+            value={search}
+            onChange={e => setSearch(e.target.value)}
+            style={{ flex: 1, border: 'none', outline: 'none', background: 'transparent', fontSize: '0.9rem', color: 'var(--color-text)' }}
           />
         </div>
-
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-          <select
-            className="table-input"
-            value={typeFilter}
-            onChange={e => setTypeFilter(e.target.value)}
-            style={{ padding: '4px 8px', fontSize: '0.85rem', width: 'auto' }}
-          >
-            <option value="ALL">Tous les types</option>
-            <option value="APPORTEUR">Apporteurs</option>
-            <option value="AGENT_COMMERCIAL">Commerciaux</option>
-            <option value="RESPONSABLE">Responsables de service</option>
-          </select>
-
-          <select
-            className="table-input"
-            value={statusFilter}
-            onChange={e => setStatusFilter(e.target.value)}
-            style={{ padding: '4px 8px', fontSize: '0.85rem', width: 'auto' }}
-          >
-            <option value="ALL">Tous les statuts</option>
-            <option value="EN_ATTENTE">En attente</option>
-            <option value="A_VALIDER">À valider (legacy)</option>
-            <option value="A_PAYER">À payer (legacy)</option>
-            <option value="VALIDEE">Validée</option>
-            <option value="PAYEE">Payée</option>
-            <option value="ANNULEE">Annulée</option>
-          </select>
-        </div>
+        <select className="table-input" value={statusFilter} onChange={e => setStatusFilter(e.target.value as typeof statusFilter)} style={{ width: 'auto', padding: '4px 8px', fontSize: '0.85rem' }}>
+          <option value="ALL">Tous les statuts</option>
+          {(Object.keys(STATUS_STYLE) as CommissionStatus[]).map(k => <option key={k} value={k}>{STATUS_STYLE[k].label}</option>)}
+        </select>
       </div>
 
-      {/* Table */}
-      <div className="card">
-        <div className="table-responsive">
-          <table className="data-table responsive-table">
-            <thead>
-              <tr>
-                <th>Bénéficiaire</th>
-                <th>Type d'Ayant-droit</th>
-                <th>Commande Associée</th>
-                <th>Statut</th>
-                <th>Date Règlement</th>
-                <th style={{ textAlign: 'right' }}>Montant</th>
-                <th>Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {filteredCommissions.map(comm => {
-                const prest = crmPrestations.find(p => p.id === comm.prestation_id);
-
-                return (
-                  <tr key={comm.id}>
-                    <td data-label="Bénéficiaire">
-                      <strong>{comm.beneficiaire_nom}</strong>
-                    </td>
-                    <td data-label="Type">{getTypeBadge(comm.type_beneficiaire)}</td>
-                    <td data-label="Commande">
-                      {prest ? (
-                        <div>
-                          <strong style={{ color: 'var(--color-primary)' }}>{prest.reference}</strong>
-                          <div style={{ fontSize: '0.75rem', color: 'var(--color-text-muted)' }}>{prest.designation}</div>
-                        </div>
-                      ) : (
-                        <span style={{ color: 'var(--color-text-muted)', fontSize: '0.85rem' }}>-</span>
-                      )}
-                    </td>
-                    <td data-label="Statut">{getStatusBadge(comm.statut)}</td>
-                    <td data-label="Date">
-                      {comm.statut === 'PAYEE' ? (
-                        <span style={{ fontSize: '0.85rem' }}>
-                          {comm.date_reglement || '-'} ({comm.mode_reglement || 'ESPECES'})
-                        </span>
-                      ) : '-'}
-                    </td>
-                    <td data-label="Montant" style={{ textAlign: 'right' }}>
-                      <strong style={{ fontSize: '1rem', color: 'var(--color-primary)' }}>
-                        {(comm.montant || 0).toLocaleString('fr-FR')} FCFA
-                      </strong>
-                    </td>
-                    <td data-label="Actions">
-                      <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
-                        {/* Validation et paiement réservés à la Direction (décaissement financier) */}
-                        {isDirecteur && comm.statut === 'EN_ATTENTE' && (
-                          <button
-                            className="btn btn-secondary"
-                            style={{ padding: '3px 8px', fontSize: '11px', color: '#2563EB' }}
-                            onClick={() => handleValidate(comm)}
-                            title="Valider la commission pour paiement"
-                          >
-                            <CheckCircle size={12} style={{ marginRight: '3px' }} /> Valider
-                          </button>
-                        )}
-                        {isDirecteur && (comm.statut === 'VALIDEE') && (
-                          <button
-                            className="btn btn-primary"
-                            style={{ padding: '3px 8px', fontSize: '11px', background: '#10B981', borderColor: '#10B981' }}
-                            onClick={() => handleOpenPay(comm)}
-                            title="Payer la commission (génère sortie caisse)"
-                          >
-                            <DollarSign size={12} style={{ marginRight: '3px' }} /> Payer
-                          </button>
-                        )}
-                        {comm.statut === 'PAYEE' && (
-                          <span style={{ color: '#10B981', fontSize: '12px', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '3px' }}>
-                            <CheckCircle size={14} /> Réglé
-                          </span>
-                        )}
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })}
-              {filteredCommissions.length === 0 && (
-                <tr>
-                  <td colSpan={7} style={{ textAlign: 'center', padding: '32px', color: 'var(--color-text-muted)' }}>
-                    Aucune fiche de commission trouvée.
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      {/* Modal Confirmation de Paiement */}
-      {payingCommission && (
-        <div style={{
-          position: 'fixed', top: 0, left: 0, right: 0, bottom: 0,
-          background: 'rgba(0,0,0,0.5)', display: 'flex', alignItems: 'center', justifyContent: 'center',
-          zIndex: 1000, padding: '16px'
-        }}>
-          <div className="card" style={{ maxWidth: '460px', width: '100%', padding: '24px' }}>
-            <h3 style={{ marginBottom: '12px' }}>Payer la Commission</h3>
-            <p style={{ fontSize: '0.9rem', color: 'var(--color-text-muted)', marginBottom: '16px' }}>
-              Bénéficiaire : <strong>{payingCommission.beneficiaire_nom}</strong> ({payingCommission.type_beneficiaire})<br />
-              Montant à décaisser : <strong style={{ color: '#EF4444', fontSize: '1.1rem' }}>{(payingCommission.montant || 0).toLocaleString('fr-FR')} FCFA</strong>
-            </p>
-
-            <div style={{ marginBottom: '20px' }}>
-              <label style={{ display: 'block', marginBottom: '6px', fontSize: '0.85rem', color: 'var(--color-text-muted)' }}>Mode de règlement *</label>
-              <select
-                className="table-input"
-                value={paymentMode}
-                onChange={e => setPaymentMode(e.target.value)}
-              >
-                <option value="ESPECES">Espèces</option>
-                <option value="MOBILE_MONEY">Mobile Money</option>
-                <option value="VIREMENT">Virement bancaire</option>
-                <option value="CHEQUE">Chèque</option>
-              </select>
-            </div>
-
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
-              <button className="btn btn-secondary" onClick={() => setPayingCommission(null)} disabled={isPaying}>Annuler</button>
-              <button className="btn btn-primary" onClick={handleConfirmPay} disabled={isPaying} style={{ background: '#10B981', borderColor: '#10B981' }}>
-                {isPaying ? 'Paiement en cours...' : 'Confirmer le Paiement'}
-              </button>
-            </div>
-          </div>
+      {beneficiaryRows.length === 0 ? (
+        <div className="card" style={{ padding: 30, textAlign: 'center', color: 'var(--color-text-muted)' }}>Aucune commission.</div>
+      ) : (
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(290px, 1fr))', gap: 14 }}>
+          {beneficiaryRows.map(r => {
+            const total = Number(r.total_amount) || 0;
+            const collected = Number(r.invoice_paid) || 0;
+            const collectedPct = total > 0 ? Math.min(100, Math.round((collected / total) * 100)) : 0;
+            return (
+              <div key={r.invoice_id} className="card" style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                  <div>
+                    <div style={{ fontWeight: 700 }}>{r.invoice_number}</div>
+                    <div style={{ fontSize: '0.82rem', color: 'var(--color-text-muted)' }}>{r.client_nom || 'Client'} · {fmtDate(r.issue_date)}</div>
+                  </div>
+                  <div style={{ textAlign: 'right' }}>
+                    <div style={{ fontWeight: 800, color: '#7C3AED' }}>{fmt(r.due_amount)}</div>
+                    <div style={{ fontSize: '0.72rem', color: 'var(--color-text-muted)' }}>{Number(r.commission_rate).toLocaleString('fr-FR')} % de la marge</div>
+                  </div>
+                </div>
+                <div><StatusBadge status={r.commission_status} /></div>
+                <div style={{ fontSize: '0.78rem', color: 'var(--color-text-muted)' }}>
+                  Facture encaissée : {fmt(collected)} / {fmt(total)} ({collectedPct} %)
+                </div>
+                <div style={{ height: 6, borderRadius: 3, background: 'var(--color-border)', overflow: 'hidden' }}>
+                  <div style={{ width: `${collectedPct}%`, height: '100%', background: '#2563EB' }} />
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 6, fontSize: '0.78rem' }}>
+                  <div><div style={{ color: 'var(--color-text-muted)' }}>Acquise</div><strong>{fmt(r.earned_amount)}</strong></div>
+                  <div><div style={{ color: 'var(--color-text-muted)' }}>Payée</div><strong style={{ color: '#10B981' }}>{fmt(r.paid_amount)}</strong></div>
+                  <div><div style={{ color: 'var(--color-text-muted)' }}>Solde</div><strong style={{ color: Number(r.balance) < 0 ? '#DC2626' : '#7C3AED' }}>{fmt(r.balance)}</strong></div>
+                </div>
+              </div>
+            );
+          })}
         </div>
       )}
+    </>
+  );
+
+  const payoutList = (list: Payout[], showBeneficiary: boolean) => (
+    list.length === 0 ? (
+      <div className="card" style={{ padding: 30, textAlign: 'center', color: 'var(--color-text-muted)' }}>Aucun paiement enregistré.</div>
+    ) : (
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(290px, 1fr))', gap: 14 }}>
+        {list.map(p => (
+          <div key={p.id} className="card" style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
+              <div>
+                <div style={{ fontWeight: 800, color: '#10B981', fontSize: '1.1rem' }}>{fmt(p.amount)}</div>
+                <div style={{ fontSize: '0.8rem', color: 'var(--color-text-muted)' }}>{fmtDate(p.payment_date)} · {METHODS[p.method] || p.method}</div>
+              </div>
+              {isManager && (
+                <button className="btn btn-secondary" style={{ padding: '4px 8px', fontSize: '0.75rem' }} onClick={() => cancelPayout(p)} title="Annuler ce paiement">
+                  <Undo2 size={13} /> Annuler
+                </button>
+              )}
+            </div>
+            {showBeneficiary && <div style={{ fontSize: '0.85rem' }}><User size={13} style={{ verticalAlign: -2 }} /> {userName(p.beneficiary_id)}</div>}
+            {p.reference && <div style={{ fontSize: '0.78rem' }}>Réf. : {p.reference}</div>}
+            {p.notes && <div style={{ fontSize: '0.78rem', color: 'var(--color-text-muted)' }}>{p.notes}</div>}
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+              {(p.commission_payout_lines || []).map((l, i) => (
+                <span key={i} className="badge-status" style={{ background: 'rgba(124,58,237,0.1)', color: '#7C3AED' }}>
+                  {invoiceNumber(l.invoice_id)} : {fmt(l.amount)}
+                </span>
+              ))}
+            </div>
+            <div style={{ fontSize: '0.72rem', color: 'var(--color-text-muted)' }}>
+              Payé par {userName(p.paid_by)}{p.mouvement_caisse_id ? ' · sortie de caisse enregistrée' : ''}
+            </div>
+          </div>
+        ))}
+      </div>
+    )
+  );
+
+  return (
+    <div className="dashboard">
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 20, flexWrap: 'wrap', gap: 12 }}>
+        <div>
+          <h2>{isManager ? 'Commissions des commerciaux' : 'Mes commissions'}</h2>
+          <p style={{ color: 'var(--color-text-muted)', fontSize: '0.9rem', marginTop: 4 }}>
+            Commissions fixées sur les factures, acquises au fur et à mesure de l'encaissement client.
+          </p>
+        </div>
+        <button className="btn btn-secondary" onClick={() => void load()} disabled={loading}>
+          <RefreshCw size={15} /> Actualiser
+        </button>
+      </div>
+
+      {loadError && (
+        <div className="card" style={{ padding: 14, marginBottom: 16, color: 'var(--color-error)' }}>
+          Impossible de charger les commissions (connexion requise) : {loadError}
+        </div>
+      )}
+
+      {loading && rows.length === 0 ? (
+        <div className="card" style={{ padding: 30, textAlign: 'center', color: 'var(--color-text-muted)' }}>Chargement…</div>
+      ) : !isManager ? (
+        <>
+          {kpis(beneficiarySummary)}
+          <h3 style={{ margin: '8px 0 12px' }}>Commissions par facture</h3>
+          {invoiceCards}
+          <h3 style={{ margin: '24px 0 12px' }}>Paiements reçus</h3>
+          {payoutList(beneficiaryPayouts, false)}
+        </>
+      ) : selectedBeneficiary ? (
+        <>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 16, flexWrap: 'wrap' }}>
+            <button className="btn btn-secondary" onClick={() => setSelectedBeneficiary(null)}>← Tous les bénéficiaires</button>
+            <h3 style={{ margin: 0 }}>{userName(selectedBeneficiary)}</h3>
+            {beneficiarySummary && beneficiarySummary.payable > 0 && (
+              <button className="btn btn-primary" onClick={() => openPay(beneficiarySummary)}>
+                <Banknote size={15} /> Payer
+              </button>
+            )}
+          </div>
+          {kpis(beneficiarySummary)}
+          {invoiceCards}
+          <h3 style={{ margin: '24px 0 12px' }}>Historique des paiements</h3>
+          {payoutList(beneficiaryPayouts, false)}
+        </>
+      ) : (
+        <>
+          {kpis(globalSummary)}
+          <div style={{ display: 'flex', gap: 8, marginBottom: 16 }}>
+            <button className={`btn ${tab === 'BENEFICIAIRES' ? 'btn-primary' : 'btn-secondary'}`} onClick={() => setTab('BENEFICIAIRES')}>Bénéficiaires</button>
+            <button className={`btn ${tab === 'JOURNAL' ? 'btn-primary' : 'btn-secondary'}`} onClick={() => setTab('JOURNAL')}>Journal des paiements</button>
+          </div>
+          {tab === 'JOURNAL' ? payoutList(payouts, true) : summaries.length === 0 ? (
+            <div className="card" style={{ padding: 30, textAlign: 'center', color: 'var(--color-text-muted)' }}>
+              Aucune commission. Les commissions se fixent dans Suivi factures (champ « Prime Commercial »).
+            </div>
+          ) : (
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))', gap: 14 }}>
+              {summaries.map(s => {
+                const u = users.find(x => x.id === s.beneficiaryId);
+                return (
+                  <div key={s.beneficiaryId} className="card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
+                      <div>
+                        <div style={{ fontWeight: 700 }}>{u?.name || 'Utilisateur inconnu'}</div>
+                        <div style={{ fontSize: '0.8rem', color: 'var(--color-text-muted)' }}>{u?.role || ''} · {s.invoices} facture{s.invoices > 1 ? 's' : ''}</div>
+                      </div>
+                      <div style={{ textAlign: 'right' }}>
+                        <div style={{ fontSize: '0.72rem', color: 'var(--color-text-muted)' }}>Reste à payer</div>
+                        <div style={{ fontWeight: 800, color: '#7C3AED', fontSize: '1.1rem' }}>{fmt(s.payable)}</div>
+                      </div>
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 6, fontSize: '0.78rem' }}>
+                      <div><div style={{ color: 'var(--color-text-muted)' }}>À venir</div><strong>{fmt(s.upcoming)}</strong></div>
+                      <div><div style={{ color: 'var(--color-text-muted)' }}>Acquises</div><strong style={{ color: '#2563EB' }}>{fmt(s.earned)}</strong></div>
+                      <div><div style={{ color: 'var(--color-text-muted)' }}>Payées</div><strong style={{ color: '#10B981' }}>{fmt(s.paid)}</strong></div>
+                    </div>
+                    {s.withheld > 0 && (
+                      <span className="badge-status" style={{ background: 'rgba(220,38,38,0.1)', color: '#DC2626', alignSelf: 'flex-start' }}>
+                        Trop-perçu à retenir : {fmt(s.withheld)}
+                      </span>
+                    )}
+                    <div style={{ display: 'flex', gap: 8 }}>
+                      <button className="btn btn-secondary" style={{ flex: 1 }} onClick={() => { setSelectedBeneficiary(s.beneficiaryId); setStatusFilter('ALL'); setSearch(''); }}>
+                        Détail
+                      </button>
+                      <button className="btn btn-primary" style={{ flex: 1 }} disabled={s.payable <= 0} onClick={() => openPay(s)}>
+                        <Banknote size={15} /> Payer
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </>
+      )}
+
+      <Modal
+        open={!!payFor}
+        title={payFor ? `Payer les commissions — ${userName(payFor.beneficiaryId)}` : ''}
+        onClose={() => { if (!paying) setPayFor(null); }}
+        width={480}
+        footer={
+          <>
+            <button className="btn btn-secondary" onClick={() => setPayFor(null)} disabled={paying}>Annuler</button>
+            <button className="btn btn-primary" onClick={() => void submitPay()} disabled={paying}>
+              {paying ? 'Enregistrement…' : 'Valider le paiement'}
+            </button>
+          </>
+        }
+      >
+        {payFor && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div className="card" style={{ padding: 10, fontSize: '0.85rem' }}>
+              Reste à payer : <strong style={{ color: '#7C3AED' }}>{fmt(payFor.payable)}</strong>
+              {payFor.withheld > 0 && <div style={{ color: '#DC2626', marginTop: 4 }}>Trop-perçu déjà déduit : {fmt(payFor.withheld)}</div>}
+              <div style={{ color: 'var(--color-text-muted)', marginTop: 4 }}>Le montant est réparti sur les commissions acquises les plus anciennes.</div>
+            </div>
+            <label>
+              <div style={{ fontSize: '0.78rem', fontWeight: 700, marginBottom: 4 }}>Montant payé (F)</div>
+              <input
+                type="text"
+                inputMode="numeric"
+                className="table-input"
+                style={{ width: '100%', padding: '8px 10px', fontWeight: 700 }}
+                value={payAmount ? payAmount.toLocaleString('fr-FR') : ''}
+                onChange={e => setPayAmount(Number(e.target.value.replace(/\D/g, '')) || 0)}
+              />
+            </label>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+              <label>
+                <div style={{ fontSize: '0.78rem', fontWeight: 700, marginBottom: 4 }}>Mode de paiement</div>
+                <select className="table-input" style={{ width: '100%', padding: '8px 10px' }} value={payMethod} onChange={e => setPayMethod(e.target.value)}>
+                  {Object.entries(METHODS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
+                </select>
+              </label>
+              <label>
+                <div style={{ fontSize: '0.78rem', fontWeight: 700, marginBottom: 4 }}>Date</div>
+                <input type="date" className="table-input" style={{ width: '100%', padding: '8px 10px' }} value={payDate} onChange={e => setPayDate(e.target.value)} />
+              </label>
+            </div>
+            <label>
+              <div style={{ fontSize: '0.78rem', fontWeight: 700, marginBottom: 4 }}>Référence (optionnel)</div>
+              <input type="text" className="table-input" style={{ width: '100%', padding: '8px 10px' }} value={payReference} onChange={e => setPayReference(e.target.value)} placeholder="N° de virement, reçu…" />
+            </label>
+            <label>
+              <div style={{ fontSize: '0.78rem', fontWeight: 700, marginBottom: 4 }}>Note (optionnel)</div>
+              <input type="text" className="table-input" style={{ width: '100%', padding: '8px 10px' }} value={payNotes} onChange={e => setPayNotes(e.target.value)} />
+            </label>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.85rem' }}>
+              <input type="checkbox" checked={payRecordCash} onChange={e => setPayRecordCash(e.target.checked)} />
+              Enregistrer une sortie dans le journal de caisse
+            </label>
+          </div>
+        )}
+      </Modal>
     </div>
   );
 }
