@@ -1392,6 +1392,35 @@ const shouldToastError = (key: string): boolean => {
   if (!t) return true;
   return !(t.attempts >= ERROR_TOAST_BACKOFF_ATTEMPTS && Date.now() - t.lastTried < ERROR_TOAST_BACKOFF_MS);
 };
+// Alerte unique par entité, mémorisée sur l'appareil (survit aux rechargements
+// et aux rejeux de réconciliation) : une erreur déjà signalée n'affiche plus de
+// toast, elle reste consultable dans la page des erreurs / le badge.
+const NOTIFIED_SYNC_ERRORS_KEY = 'hinov.syncErrorsNotified';
+const NOTIFIED_SYNC_ERRORS_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const readNotifiedSyncErrors = (): Record<string, number> => {
+  try {
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(NOTIFIED_SYNC_ERRORS_KEY) : null;
+    return raw ? (JSON.parse(raw) as Record<string, number>) || {} : {};
+  } catch {
+    return {};
+  }
+};
+const wasSyncErrorNotified = (key: string): boolean => {
+  const at = readNotifiedSyncErrors()[key];
+  return !!at && Date.now() - at < NOTIFIED_SYNC_ERRORS_TTL_MS;
+};
+const rememberSyncErrorNotified = (key: string) => {
+  try {
+    const now = Date.now();
+    const all = readNotifiedSyncErrors();
+    for (const [k, at] of Object.entries(all)) {
+      if (now - at > NOTIFIED_SYNC_ERRORS_TTL_MS) delete all[k];
+    }
+    all[key] = now;
+    const entries = Object.entries(all).sort((a, b) => b[1] - a[1]).slice(0, 1000);
+    localStorage.setItem(NOTIFIED_SYNC_ERRORS_KEY, JSON.stringify(Object.fromEntries(entries)));
+  } catch { /* stockage indisponible : repli sur l'anti-boucle en mémoire */ }
+};
 const markErrorSeen = (key: string) => {
   const now = Date.now();
   if (errorToastTrack.size > 500) {
@@ -4320,6 +4349,7 @@ async function processSyncQueueInner(): Promise<void> {
         };
         const message = labels[action.type] || `⚠️ Échec de synchronisation : ${action.type}`;
         let currentErrorsCount = 1;
+        let carriedAttemptsForToast = 0;
         try {
           const errors = await db.syncErrors.getItem<any[]>('errors') || [];
           // Dédupliquer par entité : un rejeu ("Tout ré-essayer", réconciliation)
@@ -4334,6 +4364,7 @@ async function processSyncQueueInner(): Promise<void> {
           const carried = carriedAttempts.get(incomingKey) ?? 0;
           if (carried > 0) carriedAttempts.delete(incomingKey);
           const prevAttempts = Math.max((existingIdx >= 0 ? (errors[existingIdx] as any)?.attempts : 0) || 0, carried);
+          carriedAttemptsForToast = prevAttempts;
           const entry = {
             action,
             failedAt: new Date().toISOString(),
@@ -4355,9 +4386,13 @@ async function processSyncQueueInner(): Promise<void> {
           // Anti-boucle : au-delà de 3 échecs en 30 min pour la même entité, plus
           // de toast — le badge d'erreurs reste la seule surface (silencieux).
           const toastKey = `${action.type}::${(action.payload && (action.payload.id ?? action.payload.reference)) ?? ''}`;
-          const toastAllowed = shouldToastError(toastKey);
+          // Toast uniquement au premier échec d'une entité : les rejeux (réconciliation,
+          // redémarrage, "Tout ré-essayer") d'une erreur déjà signalée restent silencieux.
+          const isReplay = carriedAttemptsForToast > 0 || wasSyncErrorNotified(toastKey);
+          const toastAllowed = !isReplay && shouldToastError(toastKey);
           markErrorSeen(toastKey);
           if (toastAllowed) {
+            rememberSyncErrorNotified(toastKey);
             window.dispatchEvent(new CustomEvent('sync-critical-error', { detail: { message, action } }));
           }
           window.dispatchEvent(new CustomEvent('sync-errors-updated', { detail: { count: currentErrorsCount } }));
