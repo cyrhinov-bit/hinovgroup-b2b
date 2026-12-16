@@ -13,7 +13,7 @@ import { useAppContext } from '../context/AppContext';
 import { InstallButton } from './InstallButton';
 import './Sidebar.css';
 import type { User } from '../context/AppContext';
-import { CRM_MODULE_ACCESS, isCrmUserGrantModule } from '../config/crmModuleAccess';
+import { CRM_MODULE_ACCESS, isCrmModuleAlwaysOn, isCrmUserGrantModule } from '../config/crmModuleAccess';
 import { getSavedCrmMenuOrder, loadCrmMenuOrder, CRM_MENU_ORDER_EVENT } from '../utils/crmMenuOrder';
 import toast from 'react-hot-toast';
 
@@ -273,7 +273,7 @@ export function Sidebar({ mobileOpen, setMobileOpen }: { mobileOpen?: boolean; s
       if (item.permissionKey) {
         if (isCrmUserGrantModule(item.permissionKey)) {
           if (currentUser[item.permissionKey] !== true) return false;
-        } else if (currentUser[item.permissionKey] === false) {
+        } else if (!isCrmModuleAlwaysOn(item.permissionKey) && currentUser[item.permissionKey] === false) {
           return false;
         }
         if (item.permissionKey === 'crmTeamReportsEnabled' && !currentUser.crmTeamReportsEnabled) return false;
@@ -289,7 +289,7 @@ export function Sidebar({ mobileOpen, setMobileOpen }: { mobileOpen?: boolean; s
     if (item.permissionKey) {
       if (isCrmUserGrantModule(item.permissionKey)) {
         if (currentUser[item.permissionKey] !== true) return false;
-      } else if (!isPos && currentUser[item.permissionKey] === false) {
+      } else if (!isPos && !isCrmModuleAlwaysOn(item.permissionKey) && currentUser[item.permissionKey] === false) {
         return false;
       }
       if (!isPos && item.permissionKey === 'crmTeamReportsEnabled' && !currentUser.crmTeamReportsEnabled && !isDirection) return false;

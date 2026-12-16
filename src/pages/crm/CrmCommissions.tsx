@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Award, Banknote, CheckCircle, Clock, Hourglass, RefreshCw, Search, Undo2, User, Wallet } from 'lucide-react';
+import { Banknote, CheckCircle, Clock, Hourglass, RefreshCw, Search, Undo2, User, Wallet } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { useAppContext } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
@@ -253,16 +253,6 @@ export function CrmCommissions() {
     });
   };
 
-  if (!isManager && currentUser?.crmCommissionsEnabled === false) {
-    return (
-      <div className="dashboard" style={{ textAlign: 'center', padding: '60px 20px' }}>
-        <Award size={48} color="var(--color-error)" style={{ margin: '0 auto 16px' }} />
-        <h2>Module Commissions non activé</h2>
-        <p style={{ color: 'var(--color-text-muted)' }}>Ce module n'est pas activé sur votre profil. Contactez la Direction.</p>
-      </div>
-    );
-  }
-
   const kpis = (s: Summary | null) => s && (
     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 14, marginBottom: 20 }}>
       <Kpi label="À venir (non encaissé)" value={s.upcoming} color="#64748B" icon={<Hourglass size={14} />} />
@@ -374,6 +364,11 @@ export function CrmCommissions() {
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 20, flexWrap: 'wrap', gap: 12 }}>
         <div>
           <h2>{isManager ? 'Commissions des commerciaux' : 'Mes commissions'}</h2>
+          {!isManager && (
+            <span className="badge-status" style={{ background: 'rgba(100,116,139,0.12)', color: '#64748B', marginTop: 4, display: 'inline-block' }}>
+              Consultation seule — les paiements sont saisis par la Direction
+            </span>
+          )}
           <p style={{ color: 'var(--color-text-muted)', fontSize: '0.9rem', marginTop: 4 }}>
             Commissions fixées sur les factures, acquises au fur et à mesure de l'encaissement client.
           </p>

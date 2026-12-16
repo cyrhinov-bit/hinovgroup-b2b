@@ -6,7 +6,7 @@ import './DashboardDirecteur.css';
 
 export function DashboardCommercial() {
   const { currentUser: authUser } = useAuth();
-  const { quotes, clients, crmPrestations, crmCommissions, invoices, users } = useAppContext();
+  const { quotes, clients, crmPrestations, invoices, users } = useAppContext();
   const currentUser = users.find(u => u.id === authUser?.id) || authUser;
   const navigate = useNavigate();
 
@@ -14,7 +14,6 @@ export function DashboardCommercial() {
   const myClients = clients.filter(c => c.commercialId === currentUser?.id);
   const myPrestations = crmPrestations.filter(p => p.cree_par === currentUser?.id || p.commercial_id === currentUser?.id || p.apporteur_id === currentUser?.id);
   // Rattachement strict : id, créateur, ou nom exact (jamais de sous-chaîne : « Jean » ne doit pas matcher « Jean Kouassi »)
-  const myCommissions = crmCommissions.filter(c => c.beneficiaire_id === currentUser?.id || c.cree_par === currentUser?.id || (c.beneficiaire_nom && (currentUser?.name || '') !== '' && c.beneficiaire_nom.trim().toLowerCase() === (currentUser?.name || '').trim().toLowerCase()));
   const myInvoices = invoices.filter(i => i.commercialId === currentUser?.id || (i as any).commercial_id === currentUser?.id || (i as any).createdBy === currentUser?.id || (i as any).created_by === currentUser?.id);
 
   const totalQuotes = myQuotes.length;
@@ -31,7 +30,9 @@ export function DashboardCommercial() {
 
   const countedPrestations = myPrestations.filter(p => p.statut !== 'ANNULEE' && p.statut !== 'BROUILLON');
   const totalVentePrestations = countedPrestations.reduce((sum, p) => sum + (p.prix_client_final || p.montant_total_vente || 0), 0);
-  const totalCommissionsVal = myCommissions.filter(c => c.statut !== 'ANNULEE').reduce((sum, c) => sum + (c.montant || c.montant_commission || 0), 0);
+  // Commissions sur factures dont l'utilisateur est le bénéficiaire (hors factures annulées).
+  const myCommissionInvoices = invoices.filter(i => i.commercialId === currentUser?.id && i.status !== 'ANNULÉE' && (Number(i.commissionAmount) || 0) > 0);
+  const totalCommissionsVal = myCommissionInvoices.reduce((sum, i) => sum + (Number(i.commissionAmount) || 0), 0);
   const totalFactureVal = myInvoices.filter(i => (i.status as string) !== 'ANNULEE' && (i.status as string) !== 'Annulée').reduce((sum, i) => sum + (i.totalAmount || 0), 0);
 
   const getClientName = (id: string) => clients.find(c => c.id === id)?.name || 'Inconnu';
@@ -111,7 +112,7 @@ export function DashboardCommercial() {
         )}
 
         {/* Commissions (si activé pour le commercial) */}
-        {currentUser?.crmCommissionsEnabled && (
+        {(
           <div className="widget-card" style={{ cursor: 'pointer', borderLeft: '4px solid #D97706' }} onClick={() => navigate('/crm/commissions')}>
             <div className="widget-icon" style={{ background: '#D97706', color: 'white' }}>
               <Award size={28} />
@@ -120,7 +121,7 @@ export function DashboardCommercial() {
               <div className="widget-label">MES COMMISSIONS</div>
               <div className="widget-value">{totalCommissionsVal.toLocaleString('fr-FR')} F</div>
               <div style={{ fontSize: '0.75rem', color: '#D97706', marginTop: '2px', fontWeight: 600 }}>
-                {myCommissions.length} commission(s)
+                {myCommissionInvoices.length} facture(s) commissionnée(s)
               </div>
             </div>
           </div>

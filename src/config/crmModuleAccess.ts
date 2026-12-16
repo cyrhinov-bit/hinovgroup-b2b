@@ -80,6 +80,15 @@ export const CRM_MODULE_ACCESS = {
   crmMenuOrderEnabled: OPERATIONAL_CRM,
 } satisfies Record<CrmModuleKey, readonly CrmRole[]>;
 
+/**
+ * Modules toujours ouverts (sans activation par utilisateur) pour les rôles qui y
+ * ont accès : le suivi des commissions, en lecture, pour chaque bénéficiaire.
+ */
+export const CRM_ALWAYS_ON_MODULES = ['crmCommissionsEnabled'] as const;
+export function isCrmModuleAlwaysOn(moduleKey: string): boolean {
+  return (CRM_ALWAYS_ON_MODULES as readonly string[]).includes(moduleKey);
+}
+
 export function isCrmModuleAvailable(moduleKey: CrmModuleKey, role: string): boolean {
   return CRM_MODULE_ACCESS[moduleKey].some(allowedRole => allowedRole === role);
 }

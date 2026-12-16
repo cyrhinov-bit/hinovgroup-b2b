@@ -107,7 +107,7 @@ const HardwareDiagnosticPage = lazy(() => import('./components/HardwareDiagnosti
 
 import { AppProvider } from './context/AppContext';
 import { AuthProvider, useAuth } from './context/AuthContext';
-import { isCrmModuleAvailable, type CrmModuleKey } from './config/crmModuleAccess';
+import { isCrmModuleAlwaysOn, isCrmModuleAvailable, type CrmModuleKey } from './config/crmModuleAccess';
 import { ConfirmProvider } from './components/ConfirmModal';
 import { ProductImagesProvider } from './features/products/images/ProductImagesContext';
 
@@ -198,9 +198,9 @@ function RequireCrmModule({ moduleKey, children }: { moduleKey: CrmModuleKey; ch
   const { currentUser, loading } = useAuth();
   if (loading) return null;
   if (!currentUser) return <Navigate to="/login" replace />;
-  const enabled = ['crmProspectsEnabled', 'crmCallCenterEnabled', 'crmAppointmentsEnabled'].includes(moduleKey)
+  const enabled = isCrmModuleAlwaysOn(moduleKey) || (['crmProspectsEnabled', 'crmCallCenterEnabled', 'crmAppointmentsEnabled'].includes(moduleKey)
     ? currentUser[moduleKey] === true
-    : currentUser[moduleKey] !== false;
+    : currentUser[moduleKey] !== false);
   if (!isCrmModuleAvailable(moduleKey, currentUser.role) || !enabled) {
     return <Navigate to="/" replace />;
   }
