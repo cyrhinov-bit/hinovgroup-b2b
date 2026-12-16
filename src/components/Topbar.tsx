@@ -5,7 +5,7 @@ import { useAppContext } from '../context/AppContext';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { ThemeModal } from './ThemeModal';
 import { compressProfileAvatar } from '../lib/imageEnhancer';
-import { db } from '../lib/db';
+import { countVisibleSyncErrors } from '../lib/sync';
 import { toast } from 'react-hot-toast';
 import MagasinSwitcher from './pos/MagasinSwitcher';
 import './Topbar.css';
@@ -25,8 +25,8 @@ export function Topbar({ onToggleMenu }: { onToggleMenu?: () => void }) {
   useEffect(() => {
     const checkErrors = async () => {
       try {
-        const stored = (await db.syncErrors.getItem<any[]>('errors')) || [];
-        setSyncErrorsCount(stored.length);
+        // Uniquement les erreurs du compte connecté (toutes pour la Direction).
+        setSyncErrorsCount(await countVisibleSyncErrors());
       } catch {
         setSyncErrorsCount(0);
       }
@@ -34,14 +34,7 @@ export function Topbar({ onToggleMenu }: { onToggleMenu?: () => void }) {
 
     checkErrors();
 
-    const handleErrorsUpdated = (e: Event) => {
-      const detail = (e as CustomEvent)?.detail;
-      if (detail && typeof detail.count === 'number') {
-        setSyncErrorsCount(detail.count);
-      } else {
-        checkErrors();
-      }
-    };
+    const handleErrorsUpdated = () => { void checkErrors(); };
 
     window.addEventListener('sync-errors-updated', handleErrorsUpdated);
     window.addEventListener('sync-critical-error', checkErrors);

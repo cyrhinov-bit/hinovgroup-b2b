@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { platform } from '../platform';
 import { db } from '../lib/db';
+import { countVisibleSyncErrors } from '../lib/sync';
 
 export default function SyncDiagnosticPage() {
   const [status, setStatus] = useState<any>({ isOnline: true, pendingCount: 0 });
@@ -29,8 +30,7 @@ export default function SyncDiagnosticPage() {
   const loadRealQueue = async () => {
     try {
       const q = (await db.syncQueue.getItem<any[]>('queue')) || [];
-      const e = (await db.syncErrors.getItem<any[]>('errors')) || [];
-      setRealQueue({ pending: q.length, errors: e.length });
+      setRealQueue({ pending: q.length, errors: await countVisibleSyncErrors() });
     } catch {}
   };
 

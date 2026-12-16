@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { db } from '../lib/db';
+import { countVisibleSyncErrors } from '../lib/sync';
 import { 
   Home, Users, Briefcase, FileText, Folder, Shield, PieChart, Settings, 
   UserCircle, LogOut, Receipt, Coins, Target, ShoppingCart, Package, Truck, 
@@ -96,8 +96,8 @@ export function Sidebar({ mobileOpen, setMobileOpen }: { mobileOpen?: boolean; s
   useEffect(() => {
     const checkErrors = async () => {
       try {
-        const stored = (await db.syncErrors.getItem<any[]>('errors')) || [];
-        setSyncErrorsCount(stored.length);
+        // Uniquement les erreurs du compte connecté (toutes pour la Direction).
+        setSyncErrorsCount(await countVisibleSyncErrors());
       } catch {
         setSyncErrorsCount(0);
       }
@@ -105,14 +105,7 @@ export function Sidebar({ mobileOpen, setMobileOpen }: { mobileOpen?: boolean; s
 
     checkErrors();
 
-    const handleErrorsUpdated = (e: Event) => {
-      const detail = (e as CustomEvent)?.detail;
-      if (detail && typeof detail.count === 'number') {
-        setSyncErrorsCount(detail.count);
-      } else {
-        checkErrors();
-      }
-    };
+    const handleErrorsUpdated = () => { void checkErrors(); };
 
     window.addEventListener('sync-errors-updated', handleErrorsUpdated);
     window.addEventListener('sync-critical-error', checkErrors);

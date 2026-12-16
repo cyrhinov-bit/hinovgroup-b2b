@@ -431,6 +431,7 @@ export async function syncPosTransactionToServer(txData: any): Promise<{ ok: boo
 
   // Rejeu sous un compte sans droits caisse : si la vente est déjà complète sur
   // le serveur (synchronisée par le caissier), l'action est simplement soldée.
+  noteSyncFailure(error);
   if (error.code === '42501' || /Accès POS refusé/i.test(error.message || '')) {
     const { data: serverTx } = await supabase.from('pos_transactions').select('id').eq('id', p_transaction.id).maybeSingle();
     if (serverTx) {
@@ -471,6 +472,7 @@ export async function syncPosTransactionToServer(txData: any): Promise<{ ok: boo
     }
     if (txErr) {
       throwIfTransient(txErr);
+      noteSyncFailure(txErr);
       console.error('[Sync] Insertion directe pos_transactions échouée :', txErr.message);
       return { ok: false, neutralized };
     }
@@ -645,7 +647,108 @@ export interface SyncAction {
   payload: any;
   timestamp: number;
   retryCount?: number;
+  /** Compte qui a produit l'action : elle n'est envoyée qu'avec ce compte. */
+  ownerId?: string;
+  ownerName?: string;
 }
+
+// ─── Propriétaire des actions et des erreurs ─────────────────────────────────
+// La file et les erreurs sont stockées par appareil. Chaque action porte le
+// compte qui l'a produite : elle n'est envoyée qu'avec la session de ce compte,
+// et ses erreurs ne sont visibles que par lui (et la Direction, pour dépanner).
+export interface SyncActor { id: string; name?: string; role?: string }
+let syncActor: SyncActor | null = null;
+const SYNC_DIRECTION_ROLES = ['SuperAdmin', 'Directeur', 'Directeur adjoint'];
+
+/** Appelé par AuthContext à chaque changement de compte connecté. */
+export const setSyncActor = (actor: SyncActor | null) => {
+  const changed = (syncActor?.id || null) !== (actor?.id || null);
+  syncActor = actor && actor.id ? { id: actor.id, name: actor.name, role: actor.role } : null;
+  if (changed && typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('sync-errors-updated', { detail: {} }));
+  }
+};
+export const getSyncActor = (): SyncActor | null => syncActor;
+export const isSyncDirectionActor = (actor: SyncActor | null = syncActor): boolean =>
+  !!actor?.role && SYNC_DIRECTION_ROLES.includes(actor.role);
+
+/**
+ * Compte propriétaire d'une action. Les actions enregistrées avant ce marquage
+ * sont rattachées à leur auteur quand la donnée l'indique (créations : caissier
+ * ou créateur) ; sinon elles n'ont pas de propriétaire (visibles par la Direction).
+ */
+export const resolveActionOwnerId = (action: Partial<SyncAction> | null | undefined): string | undefined => {
+  if (!action) return undefined;
+  if (action.ownerId) return action.ownerId;
+  if (!String(action.type || '').startsWith('INSERT_')) return undefined;
+  const p = action.payload || {};
+  for (const candidate of [p.cashierId, p.cashier_id, p.createdBy, p.created_by, p.cree_par]) {
+    if (isUuid(candidate)) return candidate;
+  }
+  return undefined;
+};
+
+/** Une erreur (ou action en file) est visible par son propriétaire et par la Direction. */
+export const isSyncEntryVisibleTo = (entry: any, actor: SyncActor | null = syncActor): boolean => {
+  if (!actor) return false;
+  if (isSyncDirectionActor(actor)) return true;
+  const action = entry?.action ?? entry;
+  const owner = entry?.ownerId || resolveActionOwnerId(action);
+  return !!owner && owner === actor.id;
+};
+
+/** Nombre d'erreurs visibles par le compte connecté (badges). */
+export const countVisibleSyncErrors = async (actor: SyncActor | null = syncActor): Promise<number> => {
+  try {
+    const errors = (await db.syncErrors.getItem<any[]>('errors')) || [];
+    return errors.filter(e => isSyncEntryVisibleTo(e, actor)).length;
+  } catch {
+    return 0;
+  }
+};
+
+// ─── Détail de l'échec serveur ───────────────────────────────────────────────
+// Le message serveur exact (code Postgres, détail) est conservé avec l'erreur et
+// traduit en cause probable + piste de correction sur la page des erreurs.
+export interface SyncFailureDetail { code?: string; message?: string; details?: string; hint?: string }
+let lastSyncFailure: SyncFailureDetail | null = null;
+const noteSyncFailure = (err: any) => {
+  if (!err) return;
+  if (typeof err === 'string') { lastSyncFailure = { message: err }; return; }
+  lastSyncFailure = {
+    code: err.code ? String(err.code) : lastSyncFailure?.code,
+    message: String(err.message || err.error_description || err.msg || JSON.stringify(err)).slice(0, 500),
+    details: err.details ? String(err.details).slice(0, 500) : undefined,
+    hint: err.hint ? String(err.hint).slice(0, 300) : undefined,
+  };
+};
+
+export const explainSyncFailure = (detail?: SyncFailureDetail | null): { cause: string; fix: string } => {
+  const code = detail?.code || '';
+  const msg = `${detail?.message || ''} ${detail?.details || ''}`.toLowerCase();
+  if (code === '42501' || code === 'RLS_DENIED' || msg.includes('row-level security') || msg.includes('refusé') || msg.includes('permission denied')) {
+    return { cause: 'Droits insuffisants : le serveur refuse cette opération pour ce compte.', fix: "Réessayez avec le compte qui a saisi la donnée, ou demandez à la Direction d'activer le module ou le droit nécessaire." };
+  }
+  if (code === '23505' || msg.includes('duplicate key')) {
+    return { cause: 'Doublon : cet élément (ou son numéro) existe déjà sur le serveur.', fix: "Vérifiez s'il apparaît déjà en ligne ; si oui, archivez cette erreur." };
+  }
+  if (code === '23503' || msg.includes('foreign key')) {
+    return { cause: "Élément lié introuvable sur le serveur (client, produit, session…) : il n'a pas encore été envoyé ou a été supprimé.", fix: "Envoyez d'abord l'élément lié (bouton « Pousser les données en attente »), puis réessayez." };
+  }
+  if (code === '23502' || msg.includes('null value')) {
+    return { cause: 'Champ obligatoire manquant.', fix: "Rouvrez l'élément dans l'application, complétez-le et enregistrez à nouveau." };
+  }
+  if (code === '23514' || msg.includes('check constraint') || code === 'P0001') {
+    return { cause: 'Valeur refusée par une règle de gestion du serveur.', fix: 'Corrigez la valeur indiquée dans le message serveur puis réenregistrez.' };
+  }
+  if (code === '22P02' || msg.includes('invalid input syntax')) {
+    return { cause: 'Identifiant ou format de donnée invalide (souvent une ancienne donnée locale).', fix: 'Corrigez ou recréez l’élément ; si la donnée est obsolète, archivez cette erreur.' };
+  }
+  if (code === '42703' || code === 'PGRST204' || msg.includes('column')) {
+    return { cause: "Version de l'application différente de celle du serveur.", fix: "Mettez l'application à jour, puis réessayez." };
+  }
+  return { cause: detail?.message ? 'Rejet du serveur.' : "Rejet du serveur (détail non communiqué).", fix: 'Réessayez ; si le problème persiste, copiez le détail et transmettez-le au support.' };
+};
 
 export const isAuthError = (err: any): boolean => {
   if (!err) return false;
@@ -960,6 +1063,7 @@ const tryRpcQuoteUpsert = async (quoteData: any, lines: any[], tag: string): Pro
 // Vérifie si le retour Supabase est une erreur réseau (lance exception) ou logique (renvoie false)
 const checkResult = (error: any): boolean => {
   if (!error) return true;
+  noteSyncFailure(error);
   if (isAuthError(error)) {
     throw new Error(`[AuthError] ${error.message || JSON.stringify(error)}`);
   }
@@ -989,6 +1093,7 @@ const ensureRowsAffected = async (
     return true;
   }
   if (data) {
+    noteSyncFailure({ code: 'RLS_DENIED', message: `${op === 'update' ? 'Modification' : 'Suppression'} refusée par le serveur (droits insuffisants) : ${table}` });
     console.error(`[Sync] ${op === 'update' ? 'Modification' : 'Suppression'} refusée par le serveur (droits insuffisants) : ${table} ${id}`);
     return false;
   }
@@ -1247,7 +1352,11 @@ export const isRetiredServicePayload = (type: SyncActionType, payload: any): boo
 };
 
 // Ajouter une action à la file d'attente
-export const queueSyncAction = async (type: SyncActionType, payload: any, options?: { processImmediately?: boolean }) => {
+export const queueSyncAction = async (
+  type: SyncActionType,
+  payload: any,
+  options?: { processImmediately?: boolean; ownerId?: string; ownerName?: string }
+) => {
   // Ignorer immédiatement les actions portant sur l'ancien module services/photocopies
   if (isRetiredServicePayload(type, payload)) {
     console.log('[Sync] Action ignorée car liée au module de services retiré :', type);
@@ -1271,11 +1380,16 @@ export const queueSyncAction = async (type: SyncActionType, payload: any, option
   queueChain = queueChain.then(async () => {
     // Base locale réparée d'abord (conflit de version IndexedDB = écriture perdue sinon).
     await ensureDbHealth().catch(() => {});
+    // Propriétaire : celui transmis (rejeu d'une erreur, prise en charge par la
+    // Direction) ou, par défaut, le compte connecté qui produit l'action.
+    const ownerId = options?.ownerId || syncActor?.id;
+    const ownerName = options?.ownerId ? options?.ownerName : syncActor?.name;
     const action: SyncAction = {
       id: uuidv4(),
       type,
       payload: finalPayload,
-      timestamp: Date.now()
+      timestamp: Date.now(),
+      ...(ownerId ? { ownerId, ownerName } : {}),
     };
 
     const currentQueue: SyncAction[] = (await db.syncQueue.getItem('queue')) || [];
@@ -1477,6 +1591,79 @@ async function currentUserCanOperatePos(): Promise<boolean | null> {
   }
 }
 
+/**
+ * Rejoue des erreurs en conservant leur propriétaire (retirées du store une fois
+ * remises en file ; archivées pour traçabilité). `takeOver` : la Direction les
+ * reprend à son compte (auteur absent ou supprimé).
+ */
+export const requeueSyncErrors = async (
+  predicate: (entry: any) => boolean,
+  opts?: { takeOver?: boolean }
+): Promise<number> => {
+  const errors = (await db.syncErrors.getItem<any[]>('errors')) || [];
+  const selected = errors.filter(e => e?.action && !isSyncWarning(e) && predicate(e));
+  if (selected.length === 0) return 0;
+  for (const e of selected) {
+    const owner = opts?.takeOver ? syncActor : null;
+    await queueSyncAction(e.action.type, e.action.payload, {
+      processImmediately: false,
+      ownerId: owner?.id || e.ownerId || resolveActionOwnerId(e.action),
+      ownerName: owner?.name || e.ownerName || e.action.ownerName,
+    });
+  }
+  const latest = (await db.syncErrors.getItem<any[]>('errors')) || [];
+  const selectedIds = new Set(selected.map(e => e.action.id));
+  const remaining = latest.filter(e => !selectedIds.has(e?.action?.id));
+  const archived = (await db.syncErrors.getItem<any[]>('archived')) || [];
+  await db.syncErrors.setItem('archived', [...selected, ...archived].slice(0, 200));
+  await db.syncErrors.setItem('errors', remaining);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('sync-errors-updated', { detail: { total: remaining.length } }));
+  }
+  return selected.length;
+};
+
+/** Archive des erreurs (restaurables), sans toucher aux autres. */
+export const archiveSyncErrors = async (predicate: (entry: any) => boolean): Promise<number> => {
+  const errors = (await db.syncErrors.getItem<any[]>('errors')) || [];
+  const selected = errors.filter(predicate);
+  if (selected.length === 0) return 0;
+  const archived = (await db.syncErrors.getItem<any[]>('archived')) || [];
+  await db.syncErrors.setItem('archived', [...selected, ...archived].slice(0, 200));
+  await db.syncErrors.setItem('errors', errors.filter(e => !selected.includes(e)));
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('sync-errors-updated', { detail: {} }));
+  }
+  return selected.length;
+};
+
+/** Restaure les archives visibles par le compte connecté. */
+export const restoreArchivedSyncErrors = async (): Promise<number> => {
+  const archived = (await db.syncErrors.getItem<any[]>('archived')) || [];
+  const mine = archived.filter(e => isSyncEntryVisibleTo(e));
+  if (mine.length === 0) return 0;
+  const current = (await db.syncErrors.getItem<any[]>('errors')) || [];
+  await db.syncErrors.setItem('errors', [...mine, ...current].slice(0, 300));
+  await db.syncErrors.setItem('archived', archived.filter(e => !mine.includes(e)));
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('sync-errors-updated', { detail: {} }));
+  }
+  return mine.length;
+};
+
+/** La Direction reprend à son compte des actions en file d'un autre compte. */
+export const takeOverQueuedActions = async (predicate: (action: SyncAction) => boolean): Promise<number> => {
+  const actor = syncActor;
+  if (!actor || !isSyncDirectionActor(actor)) return 0;
+  let n = 0;
+  await mutateSyncQueue(q => q.map(a => {
+    if (!predicate(a)) return a;
+    n++;
+    return { ...a, ownerId: actor.id, ownerName: actor.name };
+  }));
+  return n;
+};
+
 export const processSyncQueue = async (): Promise<boolean> => {
   const r = await runExclusive(() => processSyncQueueInner());
   return r.ran;
@@ -1548,6 +1735,13 @@ async function processSyncQueueInner(): Promise<void> {
     });
 
     const processedIds = new Set<string>();
+    // Compte de la session Supabase qui exécute réellement les envois.
+    let sessionUserId: string | null = null;
+    try {
+      const { data: sessionData } = await supabase.auth.getSession();
+      sessionUserId = sessionData?.session?.user?.id ?? null;
+    } catch { /* sans session, les envois échoueront en auth et resteront en file */ }
+    let heldForOtherAccounts = 0;
     // Compteur d'échecs réseau consécutifs (head-of-line : on saute l'action
     // fautive au lieu de bloquer toute la file ; arrêt après 5 d'affilée).
     let consecutiveNetworkErrors = 0;
@@ -1564,6 +1758,13 @@ async function processSyncQueueInner(): Promise<void> {
         processedIds.add(action.id);
         continue;
       }
+      // Action d'un autre compte : conservée en file, envoyée quand son auteur
+      // se reconnecte sur cet appareil (ou prise en charge par la Direction).
+      if (action.ownerId && sessionUserId && action.ownerId !== sessionUserId) {
+        heldForOtherAccounts++;
+        continue;
+      }
+      lastSyncFailure = null;
       try {
         let success = false;
         
@@ -4305,6 +4506,7 @@ async function processSyncQueueInner(): Promise<void> {
           continue;
         }
         console.error('Erreur inattendue pour l\'action', action, e);
+        noteSyncFailure(e);
         success = false;
       }
 
@@ -4365,12 +4567,17 @@ async function processSyncQueueInner(): Promise<void> {
           if (carried > 0) carriedAttempts.delete(incomingKey);
           const prevAttempts = Math.max((existingIdx >= 0 ? (errors[existingIdx] as any)?.attempts : 0) || 0, carried);
           carriedAttemptsForToast = prevAttempts;
+          const ownerId = resolveActionOwnerId(action);
           const entry = {
             action,
             failedAt: new Date().toISOString(),
             message,
             attempts: prevAttempts + 1,
             lastTried: Date.now(),
+            ownerId,
+            ownerName: action.ownerName || (ownerId && ownerId === syncActor?.id ? syncActor?.name : undefined),
+            // Détail serveur exact (code, message) : base du diagnostic sur la page des erreurs.
+            serverError: lastSyncFailure || (existingIdx >= 0 ? (errors[existingIdx] as any)?.serverError : undefined) || undefined,
           };
           if (existingIdx >= 0) {
             errors[existingIdx] = entry;
@@ -4389,19 +4596,26 @@ async function processSyncQueueInner(): Promise<void> {
           // Toast uniquement au premier échec d'une entité : les rejeux (réconciliation,
           // redémarrage, "Tout ré-essayer") d'une erreur déjà signalée restent silencieux.
           const isReplay = carriedAttemptsForToast > 0 || wasSyncErrorNotified(toastKey);
-          const toastAllowed = !isReplay && shouldToastError(toastKey);
+          // Jamais d'alerte pour l'erreur d'un autre compte.
+          const actionOwner = resolveActionOwnerId(action);
+          const isOwnError = actionOwner ? actionOwner === syncActor?.id : isSyncDirectionActor();
+          const toastAllowed = isOwnError && !isReplay && shouldToastError(toastKey);
           markErrorSeen(toastKey);
           if (toastAllowed) {
             rememberSyncErrorNotified(toastKey);
             window.dispatchEvent(new CustomEvent('sync-critical-error', { detail: { message, action } }));
           }
-          window.dispatchEvent(new CustomEvent('sync-errors-updated', { detail: { count: currentErrorsCount } }));
+          window.dispatchEvent(new CustomEvent('sync-errors-updated', { detail: { total: currentErrorsCount } }));
         }
       }
     } catch (e) {
       console.error('Erreur boucle de synchronisation pour l\'action', action, e);
       break;
     }
+  }
+
+  if (heldForOtherAccounts > 0) {
+    console.info(`[Sync] ${heldForOtherAccounts} action(s) d'un autre compte conservée(s) en file (envoi à la reconnexion de leur auteur).`);
   }
 
   // Sauvegarder la file d'attente restante via la chaîne sérialisée (D1) : un
@@ -4524,6 +4738,12 @@ const reconcileLocalPosDataWithCloudInner = async (opts?: { force?: boolean }): 
             deferred.push(errItem);
             continue;
           }
+          // L'erreur d'un autre compte n'est rejouée qu'avec ce compte.
+          const errOwner = (errItem as any)?.ownerId || resolveActionOwnerId(errItem.action);
+          if (errOwner && syncActor?.id && errOwner !== syncActor.id) {
+            deferred.push(errItem);
+            continue;
+          }
           const attempts = Number((errItem as any)?.attempts || 0);
           const lastTried = Number((errItem as any)?.lastTried || 0);
           if (!force && attempts >= BACKOFF_ATTEMPTS && Date.now() - lastTried < BACKOFF_MS) {
@@ -4559,7 +4779,11 @@ const reconcileLocalPosDataWithCloudInner = async (opts?: { force?: boolean }): 
             if (carriedAttempts.size > 1000) carriedAttempts.clear();
             carriedAttempts.set(carryKey, attempts);
           }
-          await queueSyncAction(action.type, action.payload, { processImmediately: false });
+          await queueSyncAction(action.type, action.payload, {
+            processImmediately: false,
+            ownerId: errOwner,
+            ownerName: (errItem as any)?.ownerName || action.ownerName,
+          });
           errorsReplayed++;
         }
       }

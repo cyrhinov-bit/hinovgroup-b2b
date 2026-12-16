@@ -6,6 +6,7 @@ import { rememberOfflinePin, verifyOfflinePin, migrateLegacyCachedPins } from '.
 import { loadUserGeminiKey } from '../lib/geminiKey';
 import type { User } from './AppContext';
 import { getUserThemeColor, applyTheme } from '../lib/theme';
+import { setSyncActor } from '../lib/sync';
 
 interface AuthState {
   currentUser: User | null;
@@ -69,6 +70,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       return null;
     }
   });
+  // Le moteur de synchronisation rattache chaque action au compte connecté
+  // (appel idempotent, fait pendant le rendu pour précéder les effets enfants
+  // qui enfilent des actions).
+  setSyncActor(currentUser ? { id: currentUser.id, name: currentUser.name, role: currentUser.role } : null);
   
   // Migration unique : les PIN en clair du cache local deviennent des
   // vérificateurs hachés (connexion hors-ligne conservée), puis sont effacés.
