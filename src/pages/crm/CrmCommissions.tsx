@@ -7,6 +7,8 @@ import { useConfirm } from '../../components/ConfirmModal';
 import { Modal } from '../../components/ui/Modal';
 import { supabase } from '../../lib/supabase';
 import { isCommissionManagerRole } from '../../config/crmModuleAccess';
+import { YearMonthNavigator } from '../../components/YearMonthNavigator';
+import { MONTH_NAMES } from '../../lib/period';
 
 /**
  * Commissions calculées sur les factures (Suivi factures).
@@ -129,7 +131,12 @@ export function CrmCommissions() {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
-  const [tab, setTab] = useState<'BENEFICIAIRES' | 'JOURNAL'>('BENEFICIAIRES');
+  const [tab, setTab] = useState<'COMMISSIONS' | 'HISTORIQUE'>('COMMISSIONS');
+  // Historique des paiements : navigation par exercice et par mois (comme Suivi factures).
+  const nowDate = new Date();
+  const [histYear, setHistYear] = useState(nowDate.getFullYear());
+  const [histMonth, setHistMonth] = useState(nowDate.getMonth() + 1);
+  const [histBeneficiary, setHistBeneficiary] = useState('ALL');
   const [selectedBeneficiary, setSelectedBeneficiary] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<'ALL' | CommissionStatus>('ALL');
   const [search, setSearch] = useState('');
@@ -205,6 +212,47 @@ export function CrmCommissions() {
   );
 
   const invoiceNumber = useCallback((invoiceId: string) => rows.find(r => r.invoice_id === invoiceId)?.invoice_number || 'Facture', [rows]);
+
+  const payoutYearMonth = (p: Payout): [number, number] => {
+    const [y, m] = String(p.payment_date || p.created_at || '').slice(0, 10).split('-').map(Number);
+    return [y || nowDate.getFullYear(), m || 1];
+  };
+  const historyPayouts = useMemo(
+    () => payouts.filter(p => (isManager ? histBeneficiary === 'ALL' || p.beneficiary_id === histBeneficiary : p.beneficiary_id === currentUser?.id)),
+    [payouts, isManager, histBeneficiary, currentUser?.id]
+  );
+  const historyYears = useMemo(() => {
+    const ys = new Set<number>([nowDate.getFullYear()]);
+    historyPayouts.forEach(p => ys.add(payoutYearMonth(p)[0]));
+    return Array.from(ys).sort((a, b) => a - b);
+  }, [historyPayouts]); // eslint-disable-line react-hooks/exhaustive-deps
+  const historyMonthCounts = useMemo(() => {
+    const counts = Array(12).fill(0);
+    historyPayouts.forEach(p => {
+      const [y, m] = payoutYearMonth(p);
+      if (y === histYear) counts[m - 1]++;
+    });
+    return counts;
+  }, [historyPayouts, histYear]); // eslint-disable-line react-hooks/exhaustive-deps
+  const yearPayouts = useMemo(() => historyPayouts.filter(p => payoutYearMonth(p)[0] === histYear), [historyPayouts, histYear]); // eslint-disable-line react-hooks/exhaustive-deps
+  const monthPayouts = useMemo(() => yearPayouts.filter(p => payoutYearMonth(p)[1] === histMonth), [yearPayouts, histMonth]); // eslint-disable-line react-hooks/exhaustive-deps
+  const sumAmounts = (list: Payout[]) => list.reduce((s, p) => s + (Number(p.amount) || 0), 0);
+  const monthByBeneficiary = useMemo(() => {
+    const m = new Map<string, { total: number; count: number }>();
+    for (const p of monthPayouts) {
+      const cur = m.get(p.beneficiary_id) || { total: 0, count: 0 };
+      cur.total += Number(p.amount) || 0;
+      cur.count++;
+      m.set(p.beneficiary_id, cur);
+    }
+    return Array.from(m.entries()).sort((a, b) => b[1].total - a[1].total);
+  }, [monthPayouts]);
+  const monthByMethod = useMemo(() => {
+    const m = new Map<string, number>();
+    for (const p of monthPayouts) m.set(p.method, (m.get(p.method) || 0) + (Number(p.amount) || 0));
+    return Array.from(m.entries());
+  }, [monthPayouts]);
+  const payoutBeneficiaries = useMemo(() => Array.from(new Set(payouts.map(p => p.beneficiary_id))), [payouts]);
 
   const openPay = (s: Summary) => {
     setPayFor(s);
@@ -359,6 +407,70 @@ export function CrmCommissions() {
     )
   );
 
+  const monthName = MONTH_NAMES[histMonth - 1] || '';
+  const historyView = (
+    <>
+      {isManager && (
+        <div className="card" style={{ marginBottom: 12, padding: '10px 14px', display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+          <User size={16} color="var(--color-text-muted)" />
+          <select className="table-input" value={histBeneficiary} onChange={e => setHistBeneficiary(e.target.value)} style={{ width: 'auto', padding: '4px 8px', fontSize: '0.85rem' }}>
+            <option value="ALL">Tous les bénéficiaires</option>
+            {payoutBeneficiaries.map(id => <option key={id} value={id}>{userName(id)}</option>)}
+          </select>
+        </div>
+      )}
+      <YearMonthNavigator
+        years={historyYears}
+        selectedYear={histYear}
+        selectedMonth={histMonth}
+        monthCounts={historyMonthCounts}
+        onYearChange={setHistYear}
+        onMonthChange={setHistMonth}
+      />
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 14, marginBottom: 16 }}>
+        <Kpi label={`Payé en ${monthName} ${histYear}`} value={sumAmounts(monthPayouts)} color="#10B981" icon={<CheckCircle size={14} />} />
+        <Kpi label={`Total payé en ${histYear}`} value={sumAmounts(yearPayouts)} color="#2563EB" icon={<Wallet size={14} />} />
+        <div className="card" style={{ padding: '14px 16px', borderLeft: '4px solid #7C3AED' }}>
+          <div style={{ color: 'var(--color-text-muted)', fontSize: '0.8rem', marginBottom: 4 }}>Paiements du mois</div>
+          <div style={{ fontSize: '1.3rem', fontWeight: 700, color: '#7C3AED' }}>
+            {monthPayouts.length}{isManager ? ` · ${monthByBeneficiary.length} bénéficiaire${monthByBeneficiary.length > 1 ? 's' : ''}` : ''}
+          </div>
+        </div>
+      </div>
+
+      {monthPayouts.length > 0 && (
+        <div className="card" style={{ padding: '12px 16px', marginBottom: 16, display: 'flex', gap: 24, flexWrap: 'wrap' }}>
+          {isManager && (
+            <div style={{ flex: 1, minWidth: 240 }}>
+              <div style={{ fontWeight: 700, fontSize: '0.85rem', marginBottom: 6 }}>Par bénéficiaire</div>
+              {monthByBeneficiary.map(([id, v]) => (
+                <div key={id} style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.85rem', padding: '3px 0', borderBottom: '1px dashed var(--color-border)' }}>
+                  <span>{userName(id)} <span style={{ color: 'var(--color-text-muted)' }}>({v.count})</span></span>
+                  <strong>{fmt(v.total)}</strong>
+                </div>
+              ))}
+            </div>
+          )}
+          <div style={{ flex: 1, minWidth: 200 }}>
+            <div style={{ fontWeight: 700, fontSize: '0.85rem', marginBottom: 6 }}>Par mode de paiement</div>
+            {monthByMethod.map(([method, total]) => (
+              <div key={method} style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.85rem', padding: '3px 0', borderBottom: '1px dashed var(--color-border)' }}>
+                <span>{METHODS[method] || method}</span>
+                <strong>{fmt(total)}</strong>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {monthPayouts.length === 0 ? (
+        <div className="card" style={{ padding: 30, textAlign: 'center', color: 'var(--color-text-muted)' }}>
+          Aucun paiement de commission en {monthName} {histYear}.
+        </div>
+      ) : payoutList(monthPayouts, isManager)}
+    </>
+  );
+
   return (
     <div className="dashboard">
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 20, flexWrap: 'wrap', gap: 12 }}>
@@ -384,15 +496,24 @@ export function CrmCommissions() {
         </div>
       )}
 
-      {loading && rows.length === 0 ? (
+      <div style={{ display: 'flex', gap: 8, marginBottom: 16, flexWrap: 'wrap' }}>
+        <button className={`btn ${tab === 'COMMISSIONS' ? 'btn-primary' : 'btn-secondary'}`} onClick={() => setTab('COMMISSIONS')}>
+          {isManager ? 'Commissions par bénéficiaire' : 'Mes commissions'}
+        </button>
+        <button className={`btn ${tab === 'HISTORIQUE' ? 'btn-primary' : 'btn-secondary'}`} onClick={() => setTab('HISTORIQUE')}>
+          Historique des paiements
+        </button>
+      </div>
+
+      {loading && rows.length === 0 && payouts.length === 0 ? (
+        <div className="card" style={{ padding: 30, textAlign: 'center', color: 'var(--color-text-muted)' }}>Chargement…</div>
+      ) : tab === 'HISTORIQUE' ? historyView : loading && rows.length === 0 ? (
         <div className="card" style={{ padding: 30, textAlign: 'center', color: 'var(--color-text-muted)' }}>Chargement…</div>
       ) : !isManager ? (
         <>
           {kpis(beneficiarySummary)}
           <h3 style={{ margin: '8px 0 12px' }}>Commissions par facture</h3>
           {invoiceCards}
-          <h3 style={{ margin: '24px 0 12px' }}>Paiements reçus</h3>
-          {payoutList(beneficiaryPayouts, false)}
         </>
       ) : selectedBeneficiary ? (
         <>
@@ -413,11 +534,7 @@ export function CrmCommissions() {
       ) : (
         <>
           {kpis(globalSummary)}
-          <div style={{ display: 'flex', gap: 8, marginBottom: 16 }}>
-            <button className={`btn ${tab === 'BENEFICIAIRES' ? 'btn-primary' : 'btn-secondary'}`} onClick={() => setTab('BENEFICIAIRES')}>Bénéficiaires</button>
-            <button className={`btn ${tab === 'JOURNAL' ? 'btn-primary' : 'btn-secondary'}`} onClick={() => setTab('JOURNAL')}>Journal des paiements</button>
-          </div>
-          {tab === 'JOURNAL' ? payoutList(payouts, true) : summaries.length === 0 ? (
+          {summaries.length === 0 ? (
             <div className="card" style={{ padding: 30, textAlign: 'center', color: 'var(--color-text-muted)' }}>
               Aucune commission. Les commissions se fixent dans Suivi factures (champ « Prime Commercial »).
             </div>
