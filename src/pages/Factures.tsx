@@ -179,6 +179,19 @@ export function Factures() {
     });
   };
 
+  // Liste de clients sans doublon : un même nom (casse, espaces et accents
+  // ignorés) n'apparaît qu'une fois, même si plusieurs fiches locales existent.
+  const clientOptions = useMemo(() => {
+    const seen = new Map<string, string>();
+    for (const c of clients) {
+      const label = String(c.company || c.name || '').replace(/\s+/g, ' ').trim();
+      if (!label) continue;
+      const key = label.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+      if (!seen.has(key)) seen.set(key, label);
+    }
+    return Array.from(seen.values()).sort((a, b) => a.localeCompare(b, 'fr'));
+  }, [clients]);
+
   const filteredUsersForModal = useMemo(() => {
     if (!commercialSearchTerm.trim()) return commissionBeneficiaries;
     const term = commercialSearchTerm.toLowerCase();
@@ -1810,6 +1823,7 @@ export function Factures() {
                     type="text"
                     required
                     list="clients-list-modal"
+                    autoComplete="off"
                     value={formClientName}
                     onChange={e => {
                       setFormClientName(e.target.value);
@@ -1824,8 +1838,8 @@ export function Factures() {
                     style={{ width: '100%', padding: '8px 12px' }}
                   />
                   <datalist id="clients-list-modal">
-                    {clients.map(c => (
-                      <option key={c.id} value={c.company || c.name} />
+                    {clientOptions.map(label => (
+                      <option key={label} value={label} />
                     ))}
                   </datalist>
                 </div>
