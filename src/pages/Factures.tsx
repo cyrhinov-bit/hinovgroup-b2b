@@ -378,7 +378,7 @@ export function Factures() {
     const invoicePayload: Partial<Invoice> = {
       invoiceNumber,
       quoteId: formQuoteId || undefined,
-      clientId: formClientId || undefined,
+      clientId: formClientId || clientIdByLabel.get(normalizeClientLabel(formClientName)) || undefined,
       clientName: formClientName.trim(),
       commercialId: formCommercialId || undefined,
       commercialName: formCommercialName.trim() || undefined,
@@ -598,6 +598,7 @@ export function Factures() {
               await addInvoice({
                 invoiceNumber: `FAC-${periodYear}-${String(periodMonth).padStart(2, '0')}-${Math.floor(1000 + Math.random() * 9000)}`,
                 clientName,
+                clientId: clientIdByLabel.get(normalizeClientLabel(clientName)),
                 commercialId: beneficiary?.id,
                 commercialName: beneficiary?.name || commercialName || undefined,
                 serviceName: serviceName || 'INFORMATIQUE',
@@ -960,12 +961,34 @@ export function Factures() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ownerInvoices, invoicePayments, selectedYear]);
 
+  // Regroupement par client : une facture sans lien vers la fiche client (saisie
+  // ou import par nom) est rattachée à la fiche du même nom (casse, espaces et
+  // accents ignorés) au lieu de former une ligne en double.
+  const normalizeClientLabel = (v: string) =>
+    v.normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const clientIdByLabel = useMemo(() => {
+    const m = new Map<string, string>();
+    for (const c of clients) {
+      for (const label of [c.company, c.name]) {
+        const k = normalizeClientLabel(String(label || ''));
+        if (k && !m.has(k)) m.set(k, c.id);
+      }
+    }
+    return m;
+  }, [clients]);
+  const clientGroupOf = (invoice: Invoice): { key: string; name: string } => {
+    const rawName = invoice.clientName || invoice.notes?.split(' - ')[0] || '';
+    const clientId = invoice.clientId || clientIdByLabel.get(normalizeClientLabel(rawName));
+    const client = clientId ? clients.find((candidate) => candidate.id === clientId) : undefined;
+    const name = client?.company || client?.name || rawName || 'Client divers';
+    const key = client ? client.id : `name:${normalizeClientLabel(name)}`;
+    return { key, name };
+  };
+
   const annualByClient = useMemo(() => {
     const summaries = new Map<string, AnnualClientSummary>();
     const ensureSummary = (invoice: Invoice) => {
-      const client = clients.find((candidate) => candidate.id === invoice.clientId);
-      const name = invoice.clientName || client?.company || client?.name || invoice.notes?.split(' - ')[0] || 'Client divers';
-      const key = invoice.clientId || `name:${name.trim().toLocaleLowerCase()}`;
+      const { key, name } = clientGroupOf(invoice);
       let summary = summaries.get(key);
       if (!summary) {
         summary = { key, name, invoiceCount: 0, invoiced: 0, paidDuringYear: 0, remaining: 0, dueDuringYear: 0, overdue: 0 };
@@ -1009,7 +1032,7 @@ export function Factures() {
     return Array.from(summaries.values()).sort(
       (a, b) => b.invoiced - a.invoiced || b.paidDuringYear - a.paidDuringYear || a.name.localeCompare(b.name),
     );
-  }, [ownerInvoices, invoicePayments, selectedYear, clients]);
+  }, [ownerInvoices, invoicePayments, selectedYear, clients, clientIdByLabel]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const clientBalances = useMemo(() => {
     const balances = new Map<string, { key: string; name: string; totalInvoiced: number; totalPaid: number; totalUnpaid: number; invoiceCount: number }>();
@@ -1022,9 +1045,7 @@ export function Factures() {
     ownerInvoices
       .filter((invoice) => invoice.status !== 'ANNULÉE' && invoice.status !== 'BROUILLON')
       .forEach((invoice) => {
-        const client = clients.find((candidate) => candidate.id === invoice.clientId);
-        const name = invoice.clientName || client?.company || client?.name || invoice.notes?.split(' - ')[0] || 'Client divers';
-        const key = invoice.clientId || `name:${name.trim().toLocaleLowerCase()}`;
+        const { key, name } = clientGroupOf(invoice);
         const balance = balances.get(key) || { key, name, totalInvoiced: 0, totalPaid: 0, totalUnpaid: 0, invoiceCount: 0 };
         const amount = Number(invoice.totalAmount) || 0;
         const paidFromRecords = Math.max(Number(invoice.amountPaid) || 0, paymentsByInvoice.get(invoice.id) || 0);
@@ -1036,7 +1057,7 @@ export function Factures() {
         balances.set(key, balance);
       });
     return Array.from(balances.values()).sort((a, b) => a.name.localeCompare(b.name));
-  }, [ownerInvoices, invoicePayments, clients]);
+  }, [ownerInvoices, invoicePayments, clients, clientIdByLabel]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const selectedClientBalance = clientBalances.find((client) => client.key === selectedBalanceClientId);
   const clientBalanceSelector = (
