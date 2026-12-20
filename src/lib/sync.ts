@@ -255,6 +255,38 @@ export const fetchPosPurges = async (force = false): Promise<PosPurge[]> => {
     return purgesCache?.list || [];
   }
 };
+// Identifiants écartés (« copie » d'une vente ou d'une session déjà enregistrée
+// sous un autre id) → identifiant conservé. Lecture seule, cache d'une minute.
+export interface PosIdAliases { sale: Map<string, string>; session: Map<string, string> }
+let aliasesCache: { at: number; value: PosIdAliases } | null = null;
+export const fetchPosIdAliases = async (force = false): Promise<PosIdAliases> => {
+  const now = Date.now();
+  const fallback = aliasesCache?.value || { sale: new Map(), session: new Map() };
+  if (!force && aliasesCache && now - aliasesCache.at < 60_000) return aliasesCache.value;
+  try {
+    const value: PosIdAliases = { sale: new Map(), session: new Map() };
+    const PAGE = 1000;
+    for (let from = 0; ; from += PAGE) {
+      const { data, error } = await supabase.from('pos_id_aliases').select('entity,old_id,kept_id')
+        .order('entity').order('old_id').range(from, from + PAGE - 1);
+      if (error) return fallback;
+      const rows = (data || []) as any[];
+      for (const row of rows) {
+        (row.entity === 'session' ? value.session : value.sale).set(String(row.old_id), String(row.kept_id));
+      }
+      if (rows.length < PAGE) break;
+    }
+    aliasesCache = { at: now, value };
+    return value;
+  } catch {
+    return fallback;
+  }
+};
+/** Même vente sous un autre id : même montant, même caissier, même instant (à 2 s près). */
+const isSameSale = (a: any, b: any): boolean =>
+  Number(a.total) === Number(b.total)
+  && (a.cashier_id || null) === (b.cashier_id || null)
+  && Math.abs(new Date(a.date).getTime() - new Date(b.date).getTime()) <= 2000;
 export const localTimeZone = (): string => {
   try {
     return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
@@ -462,6 +494,11 @@ export async function syncPosTransactionToServer(txData: any): Promise<{ ok: boo
       ({ error: txErr } = await supabase.from('pos_transactions').insert([header]));
     }
     if (txErr && isUniqueViolationError(txErr) && /transaction_number/i.test(`${txErr.message} ${txErr.details || ''}`)) {
+      // Même vente déjà enregistrée sous un autre id (renvoi) : soldée, jamais dupliquée.
+      const { data: holder, error: holderErr } = await supabase.from('pos_transactions')
+        .select('id,total,cashier_id,date').eq('transaction_number', header.transaction_number).maybeSingle();
+      throwIfTransient(holderErr);
+      if (holder && isSameSale(holder, header)) return { ok: true, neutralized };
       // Numéro en collision avec une AUTRE vente : renumérotation déterministe.
       header = { ...header, transaction_number: `${header.transaction_number}-${String(header.id).slice(0, 8)}` };
       ({ error: txErr } = await supabase.from('pos_transactions').insert([header]));
@@ -3976,7 +4013,13 @@ async function processSyncQueueInner(): Promise<void> {
           break;
         }
         case 'UPDATE_POS_TRANSACTION': {
-          const { id, lines, payments, ...data } = action.payload;
+          const { id: payloadId, lines: payloadLines, payments: payloadPayments, ...data } = action.payload;
+          // Vente écartée comme copie : le statut va à la vente conservée, qui
+          // garde ses propres lignes et paiements.
+          const keptId = (await fetchPosIdAliases()).sale.get(String(payloadId));
+          const id = keptId || payloadId;
+          const lines = keptId ? null : payloadLines;
+          const payments = keptId ? null : payloadPayments;
           const mapped: any = {};
           if (data.status !== undefined) mapped.status = data.status;
           const { error } = await supabase.from('pos_transactions').update(mapped).eq('id', id);
@@ -4829,6 +4872,8 @@ const reconcileLocalPosDataWithCloudInner = async (opts?: { force?: boolean }): 
     const purges = await fetchPosPurges(true).catch(() => [] as PosPurge[]);
     const queueNow: SyncAction[] = (await db.syncQueue.getItem<SyncAction[]>('queue')) || [];
     const queuedIds = new Set(queueNow.map(a => a?.payload?.id).filter(Boolean));
+    // Copies écartées par le serveur : ni ventes ni sessions à renvoyer.
+    const aliases = await fetchPosIdAliases(true);
     // Un échec de lecture serveur n'est plus interprété comme « tout manque »
     // (avant : catch → Set vide → re-push massif + double décrément).
     const section = async (label: string, fn: () => Promise<void>) => {
@@ -4847,7 +4892,7 @@ const reconcileLocalPosDataWithCloudInner = async (opts?: { force?: boolean }): 
       const remoteSessions = await fetchAllRemoteRows('pos_cash_sessions', 'id,status,magasin_id');
       const remoteById = new Map(remoteSessions.map((r: any) => [String(r.id), r]));
       for (const sess of localSessions) {
-        if (!sess?.id || !isUuid(sess.id) || queuedIds.has(sess.id)) continue;
+        if (!sess?.id || !isUuid(sess.id) || queuedIds.has(sess.id) || aliases.session.has(sess.id)) continue;
         const remote: any = remoteById.get(sess.id);
         if (!remote && isCoveredByPurge(sess.openedAt, sess.magasinId, purges)) continue;
         const needsPush = !remote
@@ -4866,7 +4911,7 @@ const reconcileLocalPosDataWithCloudInner = async (opts?: { force?: boolean }): 
       if (localTxs.length === 0) return;
       const remoteTxIds = await fetchAllRemoteIds('pos_transactions');
       for (const tx of localTxs) {
-        if (!tx?.id || remoteTxIds.has(tx.id) || queuedIds.has(tx.id)) continue;
+        if (!tx?.id || remoteTxIds.has(tx.id) || queuedIds.has(tx.id) || aliases.sale.has(tx.id)) continue;
         if (isCoveredByPurge(tx.date, tx.magasinId, purges)) continue;
         const remappedTx = applyProductRemapToAction('INSERT_POS_TRANSACTION', tx);
         if (remappedTx.drop) continue;

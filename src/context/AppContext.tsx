@@ -3,7 +3,7 @@ import type { ReactNode } from 'react';
 import { supabase } from '../lib/supabase';
 import { useAuth } from './AuthContext';
 import { db, ensureDbHealth } from '../lib/db';
-import { queueSyncAction, processSyncQueue, reconcileLocalPosDataWithCloud, reconcileAllOfflineDataWithCloud, resolveProductUuid, isRetiredServicePayload, getProductRemap, setProductRemap, applyProductRemapToAction, mutateSyncQueue, localTimeZone, fetchPosPurges, isCoveredByPurge } from '../lib/sync';
+import { queueSyncAction, processSyncQueue, reconcileLocalPosDataWithCloud, reconcileAllOfflineDataWithCloud, resolveProductUuid, isRetiredServicePayload, getProductRemap, setProductRemap, applyProductRemapToAction, mutateSyncQueue, localTimeZone, fetchPosPurges, fetchPosIdAliases, isCoveredByPurge } from '../lib/sync';
 import { resolveTransactionMagasinId, resolveSessionMagasinId, resolveReturnMagasinId } from '../features/pos/utils/posMagasinFilter';
 import { v4 as uuidv4 } from 'uuid';
 import toast from 'react-hot-toast';
@@ -913,6 +913,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [invoicePayments, setInvoicePayments] = useState<InvoicePayment[]>([]);
 
   const inFlightRefreshRef = useRef<Promise<void> | null>(null);
+  // Compte pour lequel le rafraîchissement en cours a été lancé.
+  const inFlightRefreshUserRef = useRef<string>('');
+  const refreshDataRef = useRef<((isBackground?: boolean, tables?: string[]) => Promise<void>) | null>(null);
   const lastRefreshTimeRef = useRef<number>(0);
 
   // Load from offline cache first, then fetch from Supabase if online
@@ -923,7 +926,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
 
     // Si un rafraîchissement est déjà en cours, réutiliser la promesse existante pour éviter de doubler les requêtes
+    const refreshUserKey = `${currentUser?.id || ''}|${canAccessPosRef.current}`;
     if (inFlightRefreshRef.current) {
+      // Lancé avant la connexion (ou pour un autre compte) : il ne contient pas
+      // les données de ce compte, on en relance un dès qu'il se termine.
+      if (inFlightRefreshUserRef.current !== refreshUserKey) {
+        await inFlightRefreshRef.current.catch(() => undefined);
+        if (!inFlightRefreshRef.current) return refreshDataRef.current?.(false, tables);
+      }
       return inFlightRefreshRef.current;
     }
 
@@ -1135,6 +1145,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
         // F1 : les échecs ne sont plus muets — journalisés avec la table concernée
         // (RLS 42501, PGRST, timeout) pour un diagnostic visible au lieu d'un cache
         // périmé affiché comme à jour.
+        // CRM et POS séparés : hors personnel du POS, ses données ne sont pas
+        // demandées (refusées par le serveur) et le cache local n'est pas touché.
+        const canReadPos = canAccessPosRef.current;
         const fetchFailures: Record<string, number> = {};
         const safeFetch = async (queryFn: () => any, allowDelta: boolean = false, label = 'requête'): Promise<any> => {
           try {
@@ -1230,20 +1243,20 @@ export function AppProvider({ children }: { children: ReactNode }) {
           () => currentUser ? safeFetchAll('v2_weekly_reports') : Promise.resolve(null),
           () => safeFetchAll('pos_categories'),
           () => safeFetchAll('pos_brands'),
-          () => safeFetchAll('pos_suppliers'),
-          () => safeFetchAll('pos_products'),
-          () => safeFetchAll('pos_stock_entries', '*, pos_stock_entry_lines(*)'),
-          () => safeFetchAll('pos_stock_movements'),
-          () => safeFetchAll('pos_inventories', '*, pos_inventory_lines(*)'),
-          () => safeFetchAll('pos_cash_sessions'),
-          () => safeFetchAll('pos_transactions', '*, pos_transaction_lines(*), pos_payments(*)'),
-          () => safeFetchAll('pos_payments'),
-          () => safeFetchAll('pos_discounts'),
+          () => canReadPos ? safeFetchAll('pos_suppliers') : Promise.resolve(null),
+          () => canReadPos ? safeFetchAll('pos_products') : Promise.resolve(null),
+          () => canReadPos ? safeFetchAll('pos_stock_entries', '*, pos_stock_entry_lines(*)') : Promise.resolve(null),
+          () => canReadPos ? safeFetchAll('pos_stock_movements') : Promise.resolve(null),
+          () => canReadPos ? safeFetchAll('pos_inventories', '*, pos_inventory_lines(*)') : Promise.resolve(null),
+          () => canReadPos ? safeFetchAll('pos_cash_sessions') : Promise.resolve(null),
+          () => canReadPos ? safeFetchAll('pos_transactions', '*, pos_transaction_lines(*), pos_payments(*)') : Promise.resolve(null),
+          () => canReadPos ? safeFetchAll('pos_payments') : Promise.resolve(null),
+          () => canReadPos ? safeFetchAll('pos_discounts') : Promise.resolve(null),
           () => safeFetchTable('pos_settings', () => supabase.from('pos_settings').select('*').limit(1).maybeSingle()),
           () => currentUser ? safeFetchAll('crm_documents') : Promise.resolve(null),
           () => currentUser ? safeFetchAll('crm_folders') : Promise.resolve(null),
           () => currentUser ? safeFetchAll('notifications') : Promise.resolve(null),
-          () => safeFetchAll('pos_returns', '*, pos_return_lines(*)'),
+          () => canReadPos ? safeFetchAll('pos_returns', '*, pos_return_lines(*)') : Promise.resolve(null),
           () => currentUser ? safeFetchAll('clients_fournisseurs') : Promise.resolve(null),
           () => currentUser ? safeFetchAll('agents_commerciaux') : Promise.resolve(null),
           () => currentUser ? safeFetchAll('prestations_commandes') : Promise.resolve(null),
@@ -1858,6 +1871,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
         }
         // Données POS transactionnelles : purges et actions en attente lues une fois.
         const hasPosSalesData = Array.isArray(posCashSessionsData) || Array.isArray(posTransactionsData) || Array.isArray(posReturnsData);
+        // Copies écartées par le serveur : retirées du cache local quand la vente
+        // (ou la session) conservée est bien présente.
+        const posAliases = hasPosSalesData ? await fetchPosIdAliases() : null;
+        const dropAliased = <T extends { id: string }>(items: T[], aliases: Map<string, string> | undefined, serverIds: Set<string>): T[] =>
+          !aliases || aliases.size === 0 ? items : items.filter(item => {
+            const keptId = aliases.get(item.id);
+            return !keptId || serverIds.has(item.id) || !serverIds.has(keptId);
+          });
         const posPurges = hasPosSalesData ? await fetchPosPurges().catch(() => []) : [];
         const pendingPosIds = hasPosSalesData
           ? await getPendingPosEntityIds(['INSERT_POS_CASH_SESSION', 'UPDATE_POS_CASH_SESSION', 'INSERT_POS_TRANSACTION', 'UPDATE_POS_TRANSACTION', 'INSERT_POS_RETURN', 'UPDATE_POS_RETURN'])
@@ -1881,7 +1902,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
             keepPendingLocal(mergeData(latestLocalSessions, parsedSafe), latestLocalSessions, pendingPosIds),
             new Set(parsed.map((x: any) => x.id)), posPurges, x => x.openedAt, x => x.magasinId
           );
-          setPosCashSessions(merged); await safeSet(db.posCashSessions, merged);
+          const kept = dropAliased(merged, posAliases?.session, new Set(parsed.map((x: any) => x.id)));
+          setPosCashSessions(kept); await safeSet(db.posCashSessions, kept);
         }
         if (Array.isArray(posTransactionsData)) {
           const parsed = posTransactionsData.map((t: any) => ({
@@ -1899,10 +1921,10 @@ export function AppProvider({ children }: { children: ReactNode }) {
             }))
           }));
           const latestLocalTxs = (await safeGet<PosTransaction[]>(db.posTransactions)) || cachedPosTransactions;
-          const baseMerged = dropPurgedLocal(
+          const baseMerged = dropAliased(dropPurgedLocal(
             keepPendingLocal(mergeData(latestLocalTxs, parsed), latestLocalTxs, pendingPosIds),
             new Set(parsed.map((x: any) => x.id)), posPurges, x => x.date, x => x.magasinId
-          );
+          ), posAliases?.sale, new Set(parsed.map((x: any) => x.id)));
           // Garde B7 : une vente valide a toujours ≥1 ligne et ≥1 paiement (panier vide bloqué
           // dans PosTerminal). Si le serveur renvoie une vente sans lignes (échec partiel de
           // synchro), ne jamais écraser le local : garder lignes/paiements locaux et remettre
@@ -2312,10 +2334,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   };
 
+    inFlightRefreshUserRef.current = refreshUserKey;
     inFlightRefreshRef.current = executeRefresh();
     return inFlightRefreshRef.current;
   }, [currentUser, canAccessProspects, updateCurrentUser]);
 
+  refreshDataRef.current = refreshData;
   useEffect(() => { refreshData(); }, [refreshData]);
 
   // Realtime delta sync & live POS subscriptions

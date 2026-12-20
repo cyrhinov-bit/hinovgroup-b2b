@@ -1,6 +1,7 @@
 import { useState, useMemo, useEffect, useRef } from 'react';
 import { Search, ShoppingBag, Plus, Check, X, Smartphone, Home, Layers, Sparkles, RefreshCw, Loader2 } from 'lucide-react';
 import { useAppContext } from '../../context/AppContext';
+import { useAuth } from '../../context/AuthContext';
 import type { PosProduct, PosCategory } from '../../context/AppContext';
 import type { CartItem } from '../../lib/whatsappOrder';
 import { formatFCFA } from '../../lib/whatsappOrder';
@@ -13,7 +14,15 @@ import { matchesProductSearch } from '../../lib/searchUtils';
 import './PublicCatalog.css';
 
 export function PublicCatalog() {
-  const { posProducts, posCategories, posBrands, posSettings, users, refreshData } = useAppContext();
+  const { posProducts: staffProducts, posCategories, posBrands, posSettings, users, refreshData } = useAppContext();
+  const { currentUser } = useAuth();
+  // Personnel du POS : stock en direct du contexte. Visiteurs et comptes CRM :
+  // catalogue public uniquement (pas de prix d'achat).
+  const isPosStaff = !!currentUser && (
+    ['SuperAdmin', 'Directeur', 'Directeur adjoint', 'Gerant', 'Caissier', 'Encaisseur'].includes(currentUser.role)
+    || !!currentUser.posRole
+  );
+  const posProducts = useMemo(() => (isPosStaff ? staffProducts : []), [isPosStaff, staffProducts]);
 
   // Produits et catégories de secours si le contexte n'a pas encore chargé
   const [localProducts, setLocalProducts] = useState<PosProduct[]>([]);
@@ -25,7 +34,7 @@ export function PublicCatalog() {
     setIsFetchingDirect(true);
     try {
       // 1. Lire d'abord depuis IndexedDB
-      const cachedProds = await db.posProducts.getItem<PosProduct[]>('data');
+      const cachedProds = await db.posProducts.getItem<PosProduct[]>('public_catalog');
       const cachedCats = await db.posCategories.getItem<PosCategory[]>('data');
       if (cachedProds && cachedProds.length > 0) {
         setLocalProducts(cachedProds);
@@ -37,16 +46,12 @@ export function PublicCatalog() {
       // 2. Récupérer depuis Supabase si connecté
       if (navigator.onLine) {
         const [prodsRes, catsRes] = await Promise.all([
-          supabase.from('pos_products').select('id,reference,barcode,isbn,name,family,category_id,brand_id,selling_price,quantity,min_stock,image_url,description,status,is_active,unit,created_at,updated_at'),
+          supabase.rpc('get_public_catalog'),
           supabase.from('pos_categories').select('*')
         ]);
 
         if (prodsRes.data && prodsRes.data.length > 0) {
           const parsed: PosProduct[] = prodsRes.data.map((p: any) => {
-            let purchasePrice = p.purchase_price;
-            if (p.family === 'Livre' && (!purchasePrice || purchasePrice === 0) && p.selling_price > 0) {
-              purchasePrice = Math.round(p.selling_price * 0.75);
-            }
             return {
               id: p.id,
               reference: p.reference || '',
@@ -56,8 +61,8 @@ export function PublicCatalog() {
               family: p.family || 'Fourniture',
               categoryId: p.category_id || '',
               brandId: p.brand_id || '',
-              supplierId: p.supplier_id || '',
-              purchasePrice: purchasePrice ?? 0,
+              supplierId: '',
+              purchasePrice: 0,
               sellingPrice: p.selling_price ?? 0,
               quantity: p.quantity ?? 0,
               minStock: p.min_stock ?? 5,
@@ -71,7 +76,9 @@ export function PublicCatalog() {
             };
           });
           setLocalProducts(parsed);
-          await db.posProducts.setItem('data', parsed);
+          // Clé distincte : ce catalogue sans prix d'achat ne doit jamais remplacer
+          // celui du POS (les ventes suivantes partiraient avec un coût à 0).
+          await db.posProducts.setItem('public_catalog', parsed);
         }
 
         if (catsRes.data && catsRes.data.length > 0) {
