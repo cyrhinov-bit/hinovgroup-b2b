@@ -120,7 +120,7 @@ function StatusBadge({ status }: { status: CommissionStatus }) {
 }
 
 export function CrmCommissions() {
-  const { users } = useAppContext();
+  const { users, crmCaisse } = useAppContext();
   const { currentUser: authUser } = useAuth();
   const currentUser = users.find(u => u.id === authUser?.id) || authUser;
   const isManager = isCommissionManagerRole(currentUser?.role);
@@ -148,8 +148,15 @@ export function CrmCommissions() {
   const [payDate, setPayDate] = useState(today());
   const [payReference, setPayReference] = useState('');
   const [payNotes, setPayNotes] = useState('');
-  const [payRecordCash, setPayRecordCash] = useState(true);
+  // Sortie de caisse : à cocher seulement si l'argent sort réellement de VOTRE caisse.
+  const [payRecordCash, setPayRecordCash] = useState(false);
   const [paying, setPaying] = useState(false);
+
+  // Solde de la caisse CRM de la personne qui paie (même calcul que l'écran Caisse et le serveur).
+  const myCashBalance = useMemo(() => (crmCaisse || [])
+    .filter(m => m.cree_par === authUser?.id)
+    .reduce((sum, m) => sum + (m.type === 'ENTREE' ? Number(m.montant) || 0 : m.type === 'SORTIE' ? -(Number(m.montant) || 0) : 0), 0),
+  [crmCaisse, authUser?.id]);
 
   const userName = useCallback((id?: string | null) => users.find(u => u.id === id)?.name || 'Utilisateur inconnu', [users]);
 
@@ -261,7 +268,7 @@ export function CrmCommissions() {
     setPayDate(today());
     setPayReference('');
     setPayNotes('');
-    setPayRecordCash(true);
+    setPayRecordCash(false);
   };
 
   const submitPay = async () => {
@@ -269,6 +276,10 @@ export function CrmCommissions() {
     const amount = Math.round(Number(payAmount) || 0);
     if (amount <= 0) { toast.error('Saisissez un montant supérieur à zéro.'); return; }
     if (amount > payFor.payable) { toast.error(`Le montant dépasse le reste à payer (${fmt(payFor.payable)}).`); return; }
+    if (payRecordCash && amount > myCashBalance) {
+      toast.error(`Provision insuffisante : le solde de votre caisse est de ${fmt(myCashBalance)}. Enregistrez d’abord l’entrée de fonds, ou décochez la sortie de caisse.`);
+      return;
+    }
     setPaying(true);
     const { error } = await supabase.rpc('pay_invoice_commissions', {
       p_beneficiary: payFor.beneficiaryId,
@@ -636,6 +647,10 @@ export function CrmCommissions() {
               <input type="checkbox" checked={payRecordCash} onChange={e => setPayRecordCash(e.target.checked)} />
               Enregistrer une sortie dans le journal de caisse
             </label>
+            <div style={{ fontSize: '0.78rem', color: myCashBalance < 0 ? '#DC2626' : 'var(--color-text-muted)', marginTop: -4 }}>
+              Solde de votre caisse : <strong>{fmt(myCashBalance)}</strong>
+              {payRecordCash && Math.round(Number(payAmount) || 0) > myCashBalance && ' — insuffisant pour ce paiement.'}
+            </div>
           </div>
         )}
       </Modal>
