@@ -1,7 +1,7 @@
 {
   "name": "app",
   "private": true,
-  "version": "1.0.8",
+  "version": "1.0.9",
   "description": "ERP POS Desktop Application",
   "author": "ERP POS Team",
   "type": "module",
