@@ -180,6 +180,27 @@ export default function PosCash() {
   // Session effectivement clôturée par le modal (jour ou antérieure) + montants associés
   const closingExpected = closingSession ? sessionExpected(closingSession) : expectedAmount;
   const closingDiffPreview = Number(finalAmount || 0) - closingExpected;
+  // Détail du montant attendu : seules les espèces sont dans le tiroir, fonds de
+  // caisse compris (erreur fréquente : saisir le total des ventes, Mobile Money
+  // compris et sans le fonds).
+  const closingBreakdown = (() => {
+    if (!closingSession) return null;
+    const txs = validTx.filter(t => t.sessionId === closingSession.id);
+    const cash = txs.reduce((sum, t) => sum + cashOfTransaction(t), 0);
+    const mobile = txs.reduce((sum, t) => sum + mobileOfTransaction(t), 0);
+    const refunds = posReturns
+      .filter(r => r.status === 'Traité' && r.sessionId === closingSession.id)
+      .reduce((sum, r) => sum + cashRefundOf(r), 0);
+    return { fund: closingSession.initialFund || 0, cash, mobile, refunds };
+  })();
+  const typedAmount = Number(finalAmount || 0);
+  const closingHint = closingBreakdown && finalAmount !== '' && closingDiffPreview !== 0
+    ? (typedAmount === closingBreakdown.cash + closingBreakdown.mobile
+        ? 'Ce montant correspond au total des ventes (Mobile Money compris). Saisissez uniquement les espèces présentes dans le tiroir, fonds de caisse compris.'
+        : typedAmount === closingExpected - closingBreakdown.fund
+          ? 'Avez-vous oublié le fonds de caisse ? Il fait partie des espèces à compter.'
+          : null)
+    : null;
 
   const sessionSales = (s: typeof posCashSessions[number]) => {
     const tx = validTx.filter(t => t.sessionId === s.id);
@@ -612,8 +633,20 @@ export default function PosCash() {
         }
       >
         <div style={{ background: 'var(--color-surface-alt)', borderRadius: 'var(--radius-md)', padding: '12px', marginBottom: '16px', fontSize: '14px' }}>
+          {closingBreakdown && (
+            <div style={{ fontSize: '13px', color: 'var(--color-text-muted)', marginBottom: '8px', paddingBottom: '8px', borderBottom: '1px solid var(--color-border)' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between' }}><span>Fonds de caisse</span><span>{formatMoney(closingBreakdown.fund)}</span></div>
+              <div style={{ display: 'flex', justifyContent: 'space-between' }}><span>+ Ventes en espèces</span><span>{formatMoney(closingBreakdown.cash)}</span></div>
+              {closingBreakdown.refunds > 0 && (
+                <div style={{ display: 'flex', justifyContent: 'space-between' }}><span>− Remboursements en espèces</span><span>{formatMoney(closingBreakdown.refunds)}</span></div>
+              )}
+              {closingBreakdown.mobile > 0 && (
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontStyle: 'italic' }}><span>Mobile Money (hors tiroir, non compté)</span><span>{formatMoney(closingBreakdown.mobile)}</span></div>
+              )}
+            </div>
+          )}
           <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '4px' }}>
-            <span style={{ color: 'var(--color-text-muted)' }}>Montant attendu</span>
+            <span style={{ color: 'var(--color-text-muted)' }}>Espèces attendues dans le tiroir</span>
             <span style={{ fontWeight: 600 }}>{formatMoney(closingExpected)}</span>
           </div>
           <div style={{ display: 'flex', justifyContent: 'space-between' }}>
@@ -624,7 +657,7 @@ export default function PosCash() {
           </div>
         </div>
         <div>
-          <div style={{ fontSize: '13px', marginBottom: '4px', fontWeight: 500 }}>Montant réel en caisse (FCFA)</div>
+          <div style={{ fontSize: '13px', marginBottom: '4px', fontWeight: 500 }}>Espèces comptées dans le tiroir, fonds de caisse compris (FCFA)</div>
           <input
             autoFocus
             style={inputStyle}
@@ -634,6 +667,11 @@ export default function PosCash() {
             onChange={e => setFinalAmount(e.target.value.replace(/\D/g, ''))}
             placeholder="Ex : 150000"
           />
+          {closingHint && (
+            <div role="alert" style={{ marginTop: '8px', fontSize: '13px', color: '#B45309', background: '#FFFBEB', borderRadius: 'var(--radius-md)', padding: '8px 10px' }}>
+              {closingHint}
+            </div>
+          )}
         </div>
       </Modal>
     </div>

@@ -36,3 +36,5 @@ crm-mobile/
 *.sql
 !supabase/migrations/*.sql
 dev-dist/
+# Rapports d audit (contiennent des failles) : jamais publiés
+DOCUMENTATION/

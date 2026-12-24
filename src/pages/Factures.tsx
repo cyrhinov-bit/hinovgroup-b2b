@@ -35,6 +35,15 @@ import { CrmUserFilter, CRM_UNASSIGNED_USER } from '../components/crm/CrmUserFil
 import { Modal } from '../components/ui/Modal';
 import type { Invoice, InvoiceStatus } from '../types/crmModules';
 import toast from 'react-hot-toast';
+import { supabase } from '../lib/supabase';
+
+// Conditions de paiement des factures : « 30 jours » à compter de la livraison.
+const PAYMENT_TERMS_DAYS = 30;
+const dueDateAfter = (isoDate: string, days = PAYMENT_TERMS_DAYS): string => {
+  const [y, m, d] = (isoDate || '').slice(0, 10).split('-').map(Number);
+  if (!y || !m || !d) return isoDate;
+  return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10);
+};
 import { COMMISSION_BENEFICIARY_ROLES } from '../config/crmModuleAccess';
 
 const MONTH_NAMES = [
@@ -390,7 +399,7 @@ export function Factures() {
       deliveryDate: formDeliveryDate,
       issueDate: formDeliveryDate,
       paymentDate: formPaymentDate || undefined,
-      dueDate: formDeliveryDate,
+      dueDate: dueDateAfter(formDeliveryDate),
       paymentTerms: '30 jours',
       subtotal: formAmountToPay,
       taxAmount: 0,
@@ -447,6 +456,17 @@ export function Factures() {
       variant: 'danger',
       onConfirm: async () => {
         try {
+          // Commission déjà versée sur cette facture : le serveur refuserait la
+          // suppression (le paiement y est rattaché). Message clair plutôt qu'une
+          // erreur de synchronisation.
+          if (navigator.onLine) {
+            const { count } = await supabase.from('commission_payout_lines')
+              .select('id', { count: 'exact', head: true }).eq('invoice_id', inv.id);
+            if ((count ?? 0) > 0) {
+              toast.error('Suppression impossible : une commission a déjà été versée sur cette facture. Annulez d’abord ce paiement dans le module Commissions.');
+              return;
+            }
+          }
           await deleteInvoice(inv.id);
           toast.success('Ligne supprimée du registre.');
         } catch (err) {
@@ -608,7 +628,7 @@ export function Factures() {
                 deliveryDate,
                 issueDate: deliveryDate,
                 paymentDate: paymentDate || undefined,
-                dueDate: deliveryDate,
+                dueDate: dueDateAfter(deliveryDate),
                 paymentTerms: '30 jours',
                 subtotal: amountToPay,
                 taxAmount: 0,
@@ -698,7 +718,7 @@ export function Factures() {
           periodMonth: 9,
           deliveryDate: item.deliveryDate,
           issueDate: item.deliveryDate,
-          dueDate: item.deliveryDate,
+          dueDate: dueDateAfter(item.deliveryDate),
           paymentTerms: '30 jours',
           subtotal: item.amountToPay,
           taxAmount: 0,
